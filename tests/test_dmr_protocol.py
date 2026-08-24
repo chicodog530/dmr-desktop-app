@@ -11,6 +11,13 @@ def test_rptl_packet():
     assert rptl[:4] == b"RPTL"
     assert rptl[4:] == (311456001).to_bytes(4, 'big')
 
+def test_rptping_keepalive_packet():
+    client = DMRClient(callsign="KE0CGB", dmr_id=3114560)
+    ping = b"RPTPING" + client.repeater_id
+    assert len(ping) == 11
+    assert ping[:7] == b"RPTPING"
+    assert ping[7:11] == client.repeater_id
+
 def test_rptk_packet():
     test_password = "unit-test-password"
     client = DMRClient(callsign="KE0CGB", dmr_id=3114560, password=test_password)

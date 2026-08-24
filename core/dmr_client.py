@@ -181,16 +181,17 @@ class DMRClient:
             logging.error(f"Failed to send RPTL login: {e}")
 
     def _ping_loop(self):
-        """Send RPTP keepalive ping every 5 seconds only after configuration is acknowledged and state is CONNECTED"""
+        """Send 11-byte RPTPING keepalive ping every 5 seconds only after state is CONNECTED"""
         while self.running:
             time.sleep(5)
             if self.sock and self.running and self.is_connected and self.auth_state == "CONNECTED":
                 try:
-                    ping_pkt = b"RPTP" + self.repeater_id
+                    ping_pkt = b"RPTPING" + self.repeater_id
+                    assert len(ping_pkt) == 11, f"RPTPING packet length must be 11, got {len(ping_pkt)}"
                     self.sock.sendto(ping_pkt, self.master_addr)
-                    logging.debug("Sent 8-byte RPTP keepalive ping")
+                    logging.debug(f"Sent 11-byte RPTPING keepalive ping to {self.master_addr}")
                 except Exception as e:
-                    logging.debug(f"RPTP ping error: {e}")
+                    logging.debug(f"RPTPING ping error: {e}")
 
     def build_rptc_packet(self):
         """Builds and returns the exact fixed-width 302-byte Homebrew RPTC repeater configuration packet"""
@@ -242,7 +243,10 @@ class DMRClient:
         prefix = data[:4]
         logging.info(f"UDP packet received from master: prefix={prefix} length={len(data)}")
 
-        if data.startswith(b"MSTCL") or data.startswith(b"RPTCL"):
+        if data.startswith(b"MSTPONG") or data.startswith(b"RPTPONG"):
+            logging.debug("MSTPONG keepalive response received from master.")
+
+        elif data.startswith(b"MSTCL") or data.startswith(b"RPTCL"):
             logging.warning(f"Master closed connection in state {self.auth_state}: hex={data[:16].hex()}")
             self.is_connected = False
             self._set_auth_state("DISCONNECTED")
