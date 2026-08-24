@@ -84,33 +84,41 @@ class DMRClient:
         if self.on_status_change: self.on_status_change(False, "Disconnected")
 
     def _send_login(self):
-        """Send Homebrew RPTL login packet"""
+        """Send Homebrew RPTC Challenge / RPTL Login packet"""
         if not self.sock: return
-        login_pkt = bytearray()
-        login_pkt.extend(b"RPTL")
-        login_pkt.extend(self.repeater_id)
-        # Login format padding
-        login_pkt.extend(b"\x00" * 4)
         try:
-            self.sock.sendto(login_pkt, self.master_addr)
-            logging.info(f"Sent Homebrew RPTL Login to {self.master_addr}")
+            # Send RPTC first (Repeater Challenge request)
+            rptc_pkt = b"RPTC" + self.repeater_id
+            self.sock.sendto(rptc_pkt, self.master_addr)
+            
+            # Also send initial RPTL if no password is set
+            if not self.password:
+                rptl_pkt = b"RPTL" + self.repeater_id + (b"\x00" * 32)
+                self.sock.sendto(rptl_pkt, self.master_addr)
+                
+            logging.info(f"Sent Homebrew Login/Challenge request to {self.master_addr}")
         except Exception as e:
-            logging.error(f"Failed to send RPTL login: {e}")
+            logging.error(f"Failed to send Homebrew login: {e}")
 
     def _ping_loop(self):
-        """Send RPTK keepalive ping every 10 seconds"""
+        """Send RPTK keepalive ping every 10 seconds or retry login if disconnected"""
         while self.running:
-            time.sleep(10)
+            time.sleep(5)
             if self.sock and self.running:
                 try:
-                    ping_pkt = b"RPTK" + self.repeater_id
-                    self.sock.sendto(ping_pkt, self.master_addr)
+                    if self.is_connected:
+                        ping_pkt = b"RPTK" + self.repeater_id
+                        self.sock.sendto(ping_pkt, self.master_addr)
+                    else:
+                        # Retry login if not connected yet
+                        self._send_login()
                 except Exception as e:
-                    logging.debug(f"Ping send error: {e}")
+                    logging.debug(f"Ping/Login retry error: {e}")
 
     def _rx_loop(self):
         """Receive incoming UDP packets from BrandMeister Master"""
         import dmr_utils3.decode as dmr_dec
+        import hashlib
         
         while self.running:
             try:
@@ -118,14 +126,29 @@ class DMRClient:
                 if not data or len(data) < 4: continue
                 
                 sig = data[0:4]
-                if sig == b"MSTA" or sig == b"RPTA":
+                if sig == b"MSTC" and len(data) >= 12:
+                    # Master Challenge received: MSTC + repeater_id (4) + salt (4)
+                    salt = data[8:12]
+                    logging.info(f"Received MSTC Challenge salt from Master: {salt.hex()}")
+                    
+                    # Calculate SHA256(salt + password)
+                    pw_bytes = self.password.encode('utf-8')
+                    auth_hash = hashlib.sha256(salt + pw_bytes).digest()
+                    
+                    # Send RPTL with auth hash (b"RPTL" + repeater_id + auth_hash)
+                    rptl_pkt = b"RPTL" + self.repeater_id + auth_hash
+                    self.sock.sendto(rptl_pkt, self.master_addr)
+                    logging.info("Sent RPTL Authentication Hash to Master.")
+                    
+                elif sig == b"MSTA" or sig == b"RPTA":
                     if not self.is_connected:
                         self.is_connected = True
                         logging.info("Homebrew Login Acked by Master! Connected.")
                         if self.on_status_change: self.on_status_change(True, "Connected")
                 elif sig == b"MSTN" or sig == b"RPTN":
-                    logging.warning("Master NAK received!")
-                    if self.on_status_change: self.on_status_change(False, "Authentication Failed / NAK")
+                    logging.warning("Master NAK received! Incorrect Hotspot Password or DMR ID.")
+                    self.is_connected = False
+                    if self.on_status_change: self.on_status_change(False, "Auth Failed / Master NAK")
                 elif sig == b"DMRD" and len(data) >= 53:
                     # Voice Packet
                     b15 = data[15]
