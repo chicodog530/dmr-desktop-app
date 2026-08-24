@@ -20,6 +20,9 @@ CONFIG_PATH = os.path.expanduser("~/.dmr_transceiver_config.json")
 class QLogSignal(QObject):
     log_emitted = pyqtSignal(str)
 
+class QStatusSignal(QObject):
+    status_changed = pyqtSignal(bool, str)
+
 class QLogHandler(logging.Handler):
     def __init__(self, signal):
         super().__init__()
@@ -35,9 +38,12 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("DMR Transceiver - Desktop Terminal")
         self.setMinimumSize(740, 580)
         
-        # Logging Handler Setup
+        # Thread-safe Signals Setup
         self.log_signal = QLogSignal()
         self.log_signal.log_emitted.connect(self.append_log_message)
+        
+        self.status_signal = QStatusSignal()
+        self.status_signal.status_changed.connect(self._update_status_ui)
         
         self.log_handler = QLogHandler(self.log_signal)
         self.log_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))
@@ -268,7 +274,7 @@ class MainWindow(QMainWindow):
             self.connect_network()
 
     def handle_status_change(self, is_connected, message):
-        QTimer.singleShot(0, lambda: self._update_status_ui(is_connected, message))
+        self.status_signal.status_changed.emit(is_connected, message)
 
     def _update_status_ui(self, is_connected, message):
         if is_connected:
