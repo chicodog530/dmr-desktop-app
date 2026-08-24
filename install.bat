@@ -61,13 +61,12 @@ set /p CREATE_SHORTCUT="Would you like to create a Desktop Shortcut? [Y/n]: "
 if /i "%CREATE_SHORTCUT%"=="n" (
     echo [INFO] Skipped Desktop Shortcut creation.
 ) else (
-    set "TARGET_PATH=%CD%\run.bat"
-    set "SHORTCUT_PATH=%USERPROFILE%\Desktop\DMR Transceiver.lnk"
-    
-    :: VBScript to create shortcut with icon
-    powershell -Command "$s=(New-Object -COM WScript.Shell).CreateShortcut('%SHORTCUT_PATH%'); $s.TargetPath='%CD%\run.bat'; $s.WorkingDirectory='%CD%'; $s.Description='DMR Desktop Transceiver'; $s.Save()" >nul 2>&1
-    
-    echo [OK] Desktop Shortcut "DMR Transceiver" created on your Windows Desktop!
+    if exist "create_shortcut.vbs" (
+        cscript //nologo create_shortcut.vbs
+        echo [OK] Desktop Shortcut "DMR Transceiver" created on your Windows Desktop!
+    ) else (
+        echo [WARN] create_shortcut.vbs missing.
+    )
 )
 
 echo.
