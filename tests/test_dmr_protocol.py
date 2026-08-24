@@ -12,44 +12,26 @@ def test_rptl_packet():
     assert rptl[4:] == (311456001).to_bytes(4, 'big')
 
 def test_rptk_packet():
-    client = DMRClient(callsign="KE0CGB", dmr_id=3114560, password="larren1974")
+    test_password = "unit-test-password"
+    client = DMRClient(callsign="KE0CGB", dmr_id=3114560, password=test_password)
     salt = b"\x01\x02\x03\x04"
-    auth_hash = hashlib.sha256(salt + b"larren1974").digest()
+    auth_hash = hashlib.sha256(salt + test_password.encode('utf-8')).digest()
     rptk = b"RPTK" + client.repeater_id + auth_hash
     assert len(rptk) == 40
     assert rptk[:4] == b"RPTK"
     assert rptk[4:8] == (311456001).to_bytes(4, 'big')
     assert rptk[8:] == auth_hash
 
-def test_rptc_packet_offsets_and_302_length():
+def test_production_build_rptc_packet_offsets_and_302_length():
     client = DMRClient(callsign="KE0CGB", dmr_id=3114560)
-    
-    callsign_b = client.callsign.encode('ascii').ljust(8, b' ')[:8]
-    rx_freq_b = b"043880000"[:9]
-    tx_freq_b = b"043880000"[:9]
-    power_b = b"01"[:2]
-    color_code_b = b"01"[:2]
-    lat_b = b"00.00000"[:8]
-    lon_b = b"000.00000"[:9]
-    height_b = b"000"[:3]
-    location_b = b"Desktop Hotspot".ljust(20, b' ')[:20]
-    description_b = b"DMR Desktop App".ljust(19, b' ')[:19]
-    slots_b = b"3"[:1]
-    url_b = b"https://brandmeister.network".ljust(124, b' ')[:124]
-    software_id_b = b"MMDVM".ljust(40, b' ')[:40]
-    package_id_b = b"MMDVMHost".ljust(40, b' ')[:40]
-
-    packet = (b"RPTC" + client.repeater_id + callsign_b + rx_freq_b + tx_freq_b +
-              power_b + color_code_b + lat_b + lon_b + height_b +
-              location_b + description_b + slots_b + url_b +
-              software_id_b + package_id_b)
+    packet = client.build_rptc_packet()
 
     assert len(packet) == 302
     assert packet[0:4] == b"RPTC"
     assert packet[4:8] == (311456001).to_bytes(4, 'big')
     assert packet[8:16] == b"KE0CGB  "
-    assert packet[16:25] == b"043880000"
-    assert packet[25:34] == b"043880000"
+    assert packet[16:25] == b"438800000"
+    assert packet[25:34] == b"438800000"
     assert packet[34:36] == b"01"
     assert packet[36:38] == b"01"
     assert packet[38:46] == b"00.00000"
@@ -57,7 +39,7 @@ def test_rptc_packet_offsets_and_302_length():
     assert packet[55:58] == b"000"
     assert packet[58:78] == b"Desktop Hotspot     "
     assert packet[78:97] == b"DMR Desktop App    "
-    assert packet[97:98] == b"3"
+    assert packet[97:98] == b"2"
     assert packet[98:222] == b"https://brandmeister.network".ljust(124, b' ')
     assert packet[222:262] == b"MMDVM".ljust(40, b' ')
     assert packet[262:302] == b"MMDVMHost".ljust(40, b' ')
@@ -69,8 +51,11 @@ def test_rf_frame_and_dmrd_envelope():
     header_rf = encoder.generate_voice_header()
     assert len(header_rf) == 33
     
-    burst_rf = encoder.generate_voice_burst([ambe_frame]*3, 0)
-    assert len(burst_rf) == 33
+    burst_rf0 = encoder.generate_voice_burst([ambe_frame]*3, 0)
+    assert len(burst_rf0) == 33
+    
+    burst_rf5 = encoder.generate_voice_burst([ambe_frame]*3, 5)
+    assert len(burst_rf5) == 33
     
     term_rf = encoder.generate_voice_terminator()
     assert len(term_rf) == 33
@@ -82,33 +67,46 @@ def test_rf_frame_and_dmrd_envelope():
     assert dmrd_header[5:8] == (3114560).to_bytes(3, 'big')
     assert dmrd_header[8:11] == (9990).to_bytes(3, 'big')
     assert dmrd_header[11:15] == (311456001).to_bytes(4, 'big')
-    
-    # Flags byte checks:
-    # Slot 2 (0x80) | Private (0x40) | Data Sync (0x20) | Voice LC Header (0x01) = 0xE1
     assert dmrd_header[15] == (0x80 | 0x40 | 0x20 | 0x01)
     
-    # Voice burst A checks:
-    dmrd_burst = encoder.pack_mmdvm_dmrd(burst_rf, 0, 1, burst_idx=0)
-    assert len(dmrd_burst) == 55
-    # Slot 2 (0x80) | Private (0x40) | Voice Sync (0x10) | Burst 0 = 0xD0
-    assert dmrd_burst[15] == (0x80 | 0x40 | 0x10 | 0x00)
+    # Burst 0 (A) contains HBPF_VOICE_SYNC (0x10)
+    dmrd_burst0 = encoder.pack_mmdvm_dmrd(burst_rf0, 0, 1, burst_idx=0)
+    assert len(dmrd_burst0) == 55
+    assert dmrd_burst0[15] == (0x80 | 0x40 | 0x10 | 0x00)
 
-def test_handshake_state_machine_not_connected_before_config_ack():
-    client = DMRClient(callsign="KE0CGB", dmr_id=3114560)
+    # Burst 5 (F) does NOT contain HBPF_VOICE_SYNC
+    dmrd_burst5 = encoder.pack_mmdvm_dmrd(burst_rf5, 0, 6, burst_idx=5)
+    assert len(dmrd_burst5) == 55
+    assert dmrd_burst5[15] == (0x80 | 0x40 | 0x05)
+
+def test_production_state_machine_with_simulated_master_packets():
+    client = DMRClient(callsign="KE0CGB", dmr_id=3114560, password="unit-test-password")
+    client.master_addr = ("74.91.114.19", 62031)
+    
     assert client.auth_state == "DISCONNECTED"
     assert not client.is_connected
     
-    client.auth_state = "WAITING_FOR_SALT"
+    # Transition to WAITING_FOR_SALT
+    client._set_auth_state("WAITING_FOR_SALT")
+    assert client.auth_state == "WAITING_FOR_SALT"
     assert not client.is_connected
     
-    client.auth_state = "WAITING_FOR_AUTH_ACK"
+    # Feed simulated Salt ACK packet into handle_master_packet
+    salt_pkt = b"RPTACK" + client.repeater_id + b"\x01\x02\x03\x04"
+    client.handle_master_packet(salt_pkt, client.master_addr)
+    assert client.auth_state == "WAITING_FOR_AUTH_ACK"
     assert not client.is_connected
     
-    client.auth_state = "WAITING_FOR_CONFIG_ACK"
+    # Feed simulated Auth ACK packet into handle_master_packet
+    auth_ack_pkt = b"RPTACK" + client.repeater_id
+    client.handle_master_packet(auth_ack_pkt, client.master_addr)
+    assert client.auth_state == "WAITING_FOR_CONFIG_ACK"
     assert not client.is_connected
     
-    client.auth_state = "CONNECTED"
-    client.is_connected = True
+    # Feed simulated Config ACK packet into handle_master_packet
+    config_ack_pkt = b"RPTACK" + client.repeater_id
+    client.handle_master_packet(config_ack_pkt, client.master_addr)
+    assert client.auth_state == "CONNECTED"
     assert client.is_connected
 
 def test_stream_id_retention_across_transmission():

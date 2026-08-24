@@ -171,11 +171,11 @@ class DMRClient:
             await self.ws.send(raw_bytes)
 
     def _send_login(self):
-        if not self.sock: return
         try:
             self._set_auth_state("WAITING_FOR_SALT")
             rptl_pkt = b"RPTL" + self.repeater_id
-            self.sock.sendto(rptl_pkt, self.master_addr)
+            if self.sock and self.master_addr:
+                self.sock.sendto(rptl_pkt, self.master_addr)
             logging.info(f"RPTL sent to {self.master_addr} with Repeater ID: {self.repeater_id.hex()}")
         except Exception as e:
             logging.error(f"Failed to send RPTL login: {e}")
@@ -192,124 +192,140 @@ class DMRClient:
                 except Exception as e:
                     logging.debug(f"RPTP ping error: {e}")
 
-    def _send_config(self):
-        """Builds and transmits the fixed-width 302-byte Homebrew RPTC repeater configuration packet"""
-        if not self.sock: return
-        try:
-            callsign_b = self.callsign.encode('ascii', errors='ignore').ljust(8, b' ')[:8]
-            rx_freq_b = b"043880000"[:9]
-            tx_freq_b = b"043880000"[:9]
-            power_b = b"01"[:2]
-            color_code_b = b"01"[:2]
-            lat_b = b"00.00000"[:8]
-            lon_b = b"000.00000"[:9]
-            height_b = b"000"[:3]
-            location_b = b"Desktop Hotspot".ljust(20, b' ')[:20]
-            description_b = b"DMR Desktop App".ljust(19, b' ')[:19]
-            slots_b = b"3"[:1]  # 1 byte ASCII "3" = Slot 1 & Slot 2 enabled
-            url_b = b"https://brandmeister.network".ljust(124, b' ')[:124]
-            software_id_b = b"MMDVM".ljust(40, b' ')[:40]
-            package_id_b = b"MMDVMHost".ljust(40, b' ')[:40]
+    def build_rptc_packet(self):
+        """Builds and returns the exact fixed-width 302-byte Homebrew RPTC repeater configuration packet"""
+        callsign_b = self.callsign.encode('ascii', errors='ignore').ljust(8, b' ')[:8]
+        rx_freq_b = b"438800000"[:9]  # 438.800 MHz conventional UHF hotspot
+        tx_freq_b = b"438800000"[:9]  # 438.800 MHz conventional UHF hotspot
+        power_b = b"01"[:2]
+        color_code_b = b"01"[:2]
+        lat_b = b"00.00000"[:8]
+        lon_b = b"000.00000"[:9]
+        height_b = b"000"[:3]
+        location_b = b"Desktop Hotspot".ljust(20, b' ')[:20]
+        description_b = b"DMR Desktop App".ljust(19, b' ')[:19]
+        slots_b = b"2"[:1]  # Slot 2 Simplex Hotspot
+        url_b = b"https://brandmeister.network".ljust(124, b' ')[:124]
+        software_id_b = b"MMDVM".ljust(40, b' ')[:40]
+        package_id_b = b"MMDVMHost".ljust(40, b' ')[:40]
 
-            packet = (b"RPTC" + self.repeater_id + callsign_b + rx_freq_b + tx_freq_b +
-                      power_b + color_code_b + lat_b + lon_b + height_b +
-                      location_b + description_b + slots_b + url_b +
-                      software_id_b + package_id_b)
-            
-            assert len(packet) == 302, f"RPTC configuration packet must be exactly 302 bytes, got {len(packet)}"
-            
+        packet = (b"RPTC" + self.repeater_id + callsign_b + rx_freq_b + tx_freq_b +
+                  power_b + color_code_b + lat_b + lon_b + height_b +
+                  location_b + description_b + slots_b + url_b +
+                  software_id_b + package_id_b)
+        
+        assert len(packet) == 302, f"RPTC configuration packet must be exactly 302 bytes, got {len(packet)}"
+        return packet
+
+    def _send_config(self):
+        """Transmits the 302-byte RPTC repeater configuration packet built by build_rptc_packet()"""
+        try:
+            packet = self.build_rptc_packet()
             self._set_auth_state("WAITING_FOR_CONFIG_ACK")
-            self.sock.sendto(packet, self.master_addr)
-            logging.info(f"RPTC sent to {self.master_addr} with exact length {len(packet)} bytes.")
+            if self.sock and self.master_addr:
+                self.sock.sendto(packet, self.master_addr)
+                logging.info(f"RPTC sent to {self.master_addr} with exact length {len(packet)} bytes.")
         except Exception as e:
             logging.error(f"Failed to send RPTC configuration packet: {e}")
 
-    def _rx_loop(self):
-        """Receive incoming UDP packets and run the strict Homebrew authentication state machine"""
+    def handle_master_packet(self, data, addr=None):
+        """Processes an incoming UDP packet from Master server through the production state machine"""
         import dmr_utils3.decode as dmr_dec
         
+        if not data or len(data) < 4: return
+        
+        # Ignore UDP packets not received from the selected master address
+        if addr and self.master_addr and (addr[0] != self.master_addr[0] or addr[1] != self.master_addr[1]):
+            logging.debug(f"Ignoring UDP packet from unselected sender: {addr}")
+            return
+
+        prefix = data[:4]
+        logging.info(f"UDP packet received from master: prefix={prefix} length={len(data)}")
+
+        if data.startswith(b"MSTCL") or data.startswith(b"RPTCL"):
+            logging.warning(f"Master closed connection in state {self.auth_state}: hex={data[:16].hex()}")
+            self.is_connected = False
+            self._set_auth_state("DISCONNECTED")
+            if self.on_status_change:
+                self.on_status_change(False, "Master closed connection")
+
+        elif data.startswith(b"RPTNAK") or data.startswith(b"MSTN"):
+            logging.warning("RPTNAK/MSTNAK response received from master.")
+            self.is_connected = False
+            self._set_auth_state("FAILED")
+            if self.on_status_change:
+                self.on_status_change(False, "Auth Failed / Master NAK")
+
+        elif data.startswith(b"RPTACK") or data.startswith(b"MSTA") or data.startswith(b"RPTA"):
+            if self.auth_state == "WAITING_FOR_SALT":
+                if len(data) >= 10:
+                    salt = data[6:10]
+                    logging.info("Salt challenge received from master.")
+                    pw_bytes = self.password.encode('utf-8')
+                    auth_hash = hashlib.sha256(salt + pw_bytes).digest()
+                    rptk_pkt = b"RPTK" + self.repeater_id + auth_hash
+                    
+                    self._set_auth_state("WAITING_FOR_AUTH_ACK")
+                    if self.sock and self.master_addr:
+                        self.sock.sendto(rptk_pkt, self.master_addr)
+                    logging.info("Authentication packet (RPTK) sent to master.")
+                else:
+                    logging.warning(f"Unexpected short salt packet format: hex={data[:16].hex()}")
+
+            elif self.auth_state == "WAITING_FOR_AUTH_ACK":
+                logging.info("Authentication ACK received from master.")
+                self._send_config()
+
+            elif self.auth_state == "WAITING_FOR_CONFIG_ACK":
+                logging.info("Configuration ACK received from master.")
+                self.is_connected = True
+                self._set_auth_state("CONNECTED")
+                if self.on_status_change:
+                    self.on_status_change(True, "Connected")
+
+            elif self.auth_state == "CONNECTED":
+                logging.debug("RPTACK received while CONNECTED.")
+
+            else:
+                logging.warning(f"Unexpected RPTACK in state {self.auth_state}: hex={data[:16].hex()}")
+
+        elif data.startswith(b"DMRD") and len(data) >= 53:
+            seq = data[4]
+            src_id = int.from_bytes(data[5:8], 'big')
+            dst_id = int.from_bytes(data[8:11], 'big')
+            b15 = data[15]
+            stream_id = int.from_bytes(data[16:20], 'big')
+            is_voice = (b15 & 0x20) == 0
+            
+            logging.info(f"Incoming DMRD: seq={seq} src={src_id} dst={dst_id} flags=0x{b15:02x} stream_id=0x{stream_id:08x} length={len(data)}")
+            
+            if is_voice:
+                rf_frame = data[20:53]
+                try:
+                    v = dmr_dec.voice(rf_frame)
+                    if 'AMBE' in v:
+                        ambe_data = v['AMBE'][0].tobytes() + v['AMBE'][1].tobytes() + v['AMBE'][2].tobytes()
+                        if self.vocoder and ambe_data:
+                            all_pcm_floats = []
+                            for i in range(0, len(ambe_data), 9):
+                                frame = ambe_data[i:i+9]
+                                if len(frame) == 9:
+                                    pcm_ints = self.vocoder.decode_frame(frame)
+                                    if pcm_ints:
+                                        all_pcm_floats.extend([min(1.0, max(-1.0, (x / 32768.0) * 3.0)) for x in pcm_ints])
+                            if all_pcm_floats and self.on_rx_voice:
+                                self.on_rx_voice(src_id, dst_id, all_pcm_floats)
+                except Exception as decode_err:
+                    logging.debug(f"AMBE Decode error: {decode_err}")
+        else:
+            logging.warning(f"Unexpected packet response from master: prefix={prefix} length={len(data)} hex={data[:16].hex()}")
+
+    def _rx_loop(self):
+        """Receive incoming UDP packets and run handle_master_packet()"""
         while self.running:
             try:
                 data, addr = self.sock.recvfrom(2048)
-                if not data or len(data) < 4: continue
-                
-                # Ignore UDP packets not received from the selected master address
-                if self.master_addr and (addr[0] != self.master_addr[0] or addr[1] != self.master_addr[1]):
-                    logging.debug(f"Ignoring UDP packet from unselected sender: {addr}")
-                    continue
-
-                prefix = data[:4]
-                logging.info(f"UDP packet received from master: prefix={prefix} length={len(data)}")
-
-                if data.startswith(b"RPTNAK") or data.startswith(b"MSTN"):
-                    logging.warning("RPTNAK/MSTNAK response received from master.")
-                    self.is_connected = False
-                    self._set_auth_state("FAILED")
-                    if self.on_status_change:
-                        self.on_status_change(False, "Auth Failed / Master NAK")
-
-                elif data.startswith(b"RPTACK") or data.startswith(b"MSTA") or data.startswith(b"RPTA"):
-                    if self.auth_state == "WAITING_FOR_SALT":
-                        if len(data) >= 10:
-                            salt = data[6:10]
-                            logging.info("Salt challenge received from master.")
-                            pw_bytes = self.password.encode('utf-8')
-                            auth_hash = hashlib.sha256(salt + pw_bytes).digest()
-                            rptk_pkt = b"RPTK" + self.repeater_id + auth_hash
-                            
-                            self._set_auth_state("WAITING_FOR_AUTH_ACK")
-                            self.sock.sendto(rptk_pkt, self.master_addr)
-                            logging.info("Authentication packet (RPTK) sent to master.")
-                        else:
-                            logging.warning(f"Unexpected short salt packet format: hex={data[:16].hex()}")
-
-                    elif self.auth_state == "WAITING_FOR_AUTH_ACK":
-                        logging.info("Authentication ACK received from master.")
-                        self._send_config()
-
-                    elif self.auth_state == "WAITING_FOR_CONFIG_ACK":
-                        logging.info("Configuration ACK received from master.")
-                        self.is_connected = True
-                        self._set_auth_state("CONNECTED")
-                        if self.on_status_change:
-                            self.on_status_change(True, "Connected")
-
-                    elif self.auth_state == "CONNECTED":
-                        logging.debug("RPTACK received while CONNECTED.")
-
-                    else:
-                        logging.warning(f"Unexpected RPTACK in state {self.auth_state}: hex={data[:16].hex()}")
-
-                elif data.startswith(b"DMRD") and len(data) >= 53:
-                    seq = data[4]
-                    src_id = int.from_bytes(data[5:8], 'big')
-                    dst_id = int.from_bytes(data[8:11], 'big')
-                    b15 = data[15]
-                    stream_id = int.from_bytes(data[16:20], 'big')
-                    is_voice = (b15 & 0x20) == 0
-                    
-                    logging.info(f"Incoming DMRD: seq={seq} src={src_id} dst={dst_id} flags=0x{b15:02x} stream_id=0x{stream_id:08x} length={len(data)}")
-                    
-                    if is_voice:
-                        rf_frame = data[20:53]
-                        try:
-                            v = dmr_dec.voice(rf_frame)
-                            if 'AMBE' in v:
-                                ambe_data = v['AMBE'][0].tobytes() + v['AMBE'][1].tobytes() + v['AMBE'][2].tobytes()
-                                if self.vocoder and ambe_data:
-                                    all_pcm_floats = []
-                                    for i in range(0, len(ambe_data), 9):
-                                        frame = ambe_data[i:i+9]
-                                        if len(frame) == 9:
-                                            pcm_ints = self.vocoder.decode_frame(frame)
-                                            if pcm_ints:
-                                                all_pcm_floats.extend([min(1.0, max(-1.0, (x / 32768.0) * 3.0)) for x in pcm_ints])
-                                    if all_pcm_floats and self.on_rx_voice:
-                                        self.on_rx_voice(src_id, dst_id, all_pcm_floats)
-                        except Exception as decode_err:
-                            logging.debug(f"AMBE Decode error: {decode_err}")
-                else:
-                    logging.warning(f"Unexpected packet response from master: prefix={prefix} length={len(data)} hex={data[:16].hex()}")
+                self.handle_master_packet(data, addr)
             except socket.timeout:
                 continue
             except Exception as e:
@@ -336,7 +352,6 @@ class DMRClient:
             self.encoder.dst_id = target_tg
             self.encoder.call_type = effective_call_type
             
-            # Generate ONE stream ID for the complete transmission
             sid = self.encoder.generate_new_stream_id()
             logging.info(f"Starting new voice transmission to TG {target_tg} ({effective_call_type}) with stream ID 0x{sid:08x}")
             

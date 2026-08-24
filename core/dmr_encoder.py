@@ -82,17 +82,18 @@ class DMREncoder:
         frame.extend(a0)
         frame.extend(a1[:36])
         
-        if sequence_number == 0 or sequence_number == 5:
-            # Burst A and F use Voice SYNC
+        if sequence_number == 0:
+            # Burst A ONLY uses Voice SYNC
             frame.extend(MS_VOICE_SYNC)
         else:
-            # Burst B, C, D, E use Embedded LC
+            # Bursts B, C, D, E, F use Embedded Signaling
             lc = self._create_lc()
             emb_lc_ints = bptc.encode_emblc(lc)
-            emb_int = emb_lc_ints[sequence_number]
+            emb_idx = sequence_number if sequence_number in (1, 2, 3, 4) else 4
+            emb_int = emb_lc_ints[emb_idx]
             
-            lcss_map = {1: 1, 2: 3, 3: 3, 4: 2}  # B=1, C=3, D=3, E=2
-            lcss = lcss_map[sequence_number]
+            lcss_map = {1: 1, 2: 3, 3: 3, 4: 2, 5: 0}  # B=1, C=3, D=3, E=2, F=0 (Null LCSS)
+            lcss = lcss_map.get(sequence_number, 0)
             pi = 0
             b0 = (self.color_code << 4) | (pi << 3) | (lcss << 1)
             emb = qr.encode(bytearray([b0, 0]))
