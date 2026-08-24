@@ -6,7 +6,7 @@ from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QGroupBox, QStatusBar, QMessageBox, QFrame, QTabWidget,
                              QPlainTextEdit)
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
-from PyQt6.QtGui import QIcon, QKeySequence, QShortcut, QTextCursor
+from PyQt6.QtGui import QIcon, QTextCursor
 
 from ui.presets_widget import PresetsWidget
 from ui.tg_search_dialog import TGSearchDialog
@@ -171,6 +171,11 @@ class MainWindow(QMainWindow):
         btn_tune.clicked.connect(self.manual_tune)
         chan_layout.addWidget(btn_tune)
 
+        btn_link = QPushButton("⚡ Link TG")
+        btn_link.setToolTip("Sends a brief 0.5s PTT keyup to dynamically activate this Talkgroup on BrandMeister")
+        btn_link.clicked.connect(self.link_current_tg)
+        chan_layout.addWidget(btn_link)
+
         btn_search = QPushButton("🔍 Directory Search")
         btn_search.clicked.connect(self.open_tg_search)
         chan_layout.addWidget(btn_search)
@@ -192,7 +197,7 @@ class MainWindow(QMainWindow):
         self.lbl_traffic.setStyleSheet("font-size: 14px; font-weight: bold; color: #8b949e;")
         ptt_layout.addWidget(self.lbl_traffic)
 
-        self.btn_ptt = QPushButton("PUSH TO TALK (Spacebar)")
+        self.btn_ptt = QPushButton("PUSH TO TALK (Hold Spacebar)")
         self.btn_ptt.setObjectName("btnPtt")
         self.btn_ptt.setMinimumHeight(60)
         self.btn_ptt.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -252,9 +257,21 @@ class MainWindow(QMainWindow):
         self.statusBar = QStatusBar()
         self.setStatusBar(self.statusBar)
 
-        # Spacebar PTT Shortcut
-        self.shortcut_space = QShortcut(QKeySequence("Space"), self)
-        self.shortcut_space.activated.connect(self.toggle_space_ptt)
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            if self.client.is_connected and not self.client.tx_active:
+                self.start_tx()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            if self.client.tx_active:
+                self.stop_tx()
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
 
     def append_log_message(self, msg):
         if hasattr(self, 'txt_logs') and self.txt_logs:
@@ -309,6 +326,16 @@ class MainWindow(QMainWindow):
         except ValueError:
             QMessageBox.warning(self, "Invalid TG", "Please enter a valid talkgroup number.")
 
+    def link_current_tg(self):
+        """Sends a brief 0.5s PTT keyup to dynamically link this Talkgroup on BrandMeister"""
+        if not self.client.is_connected:
+            QMessageBox.warning(self, "Not Connected", "Please connect to the master server before linking a Talkgroup.")
+            return
+
+        logging.info(f"Linking TG {self.current_tg} ({self.current_tg_name}). Sending brief PTT keyup...")
+        self.start_tx()
+        QTimer.singleShot(500, self.stop_tx)
+
     def open_tg_search(self):
         dlg = TGSearchDialog(self)
         dlg.tg_selected.connect(self.tune_talkgroup)
@@ -341,12 +368,6 @@ class MainWindow(QMainWindow):
     def on_gain_changed(self, val):
         self.audio.gain = val / 100.0
 
-    def toggle_space_ptt(self):
-        if not self.client.tx_active:
-            self.start_tx()
-        else:
-            self.stop_tx()
-
     def start_tx(self):
         if not self.client.is_connected or self.client.tx_active: return
         self.btn_ptt.setObjectName("btnPttActive")
@@ -364,7 +385,7 @@ class MainWindow(QMainWindow):
         self.client.stop_tx()
 
         self.btn_ptt.setObjectName("btnPtt")
-        self.btn_ptt.setText("PUSH TO TALK (Spacebar)")
+        self.btn_ptt.setText("PUSH TO TALK (Hold Spacebar)")
         self.btn_ptt.setStyle(self.btn_ptt.style())
         self.lbl_traffic.setText("Idle - Listening for network traffic")
         self.lbl_traffic.setStyleSheet("font-size: 14px; font-weight: bold; color: #8b949e;")
