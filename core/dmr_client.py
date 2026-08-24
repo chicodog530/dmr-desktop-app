@@ -106,8 +106,8 @@ class DMRClient:
             if self.sock and self.running:
                 try:
                     if self.is_connected:
-                        # 8-byte keepalive ping: b"RPTK" + repeater_id
-                        ping_pkt = b"RPTK" + self.repeater_id
+                        # 8-byte keepalive ping: b"RPTP" + repeater_id
+                        ping_pkt = b"RPTP" + self.repeater_id
                         self.sock.sendto(ping_pkt, self.master_addr)
                     else:
                         # Retry login if disconnected
