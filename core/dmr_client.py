@@ -194,34 +194,35 @@ class DMRClient:
                     logging.debug(f"RPTPING ping error: {e}")
 
     def build_rptc_packet(self):
-        """Builds and returns the exact 280-byte binary MMDVM Homebrew RPTC repeater configuration packet"""
-        callsign_8 = self.callsign.encode('ascii', errors='ignore').ljust(8, b' ')[:8]
-        rx_freq_4 = (438800000).to_bytes(4, 'big')  # 438.800 MHz
-        tx_freq_4 = (438800000).to_bytes(4, 'big')  # 438.800 MHz
-        power_1 = (1).to_bytes(1, 'big')
-        color_code_1 = (1).to_bytes(1, 'big')
-        lat_float = struct.pack('>f', 0.0)
-        lon_float = struct.pack('>f', 0.0)
-        height_2 = (0).to_bytes(2, 'big')
-        location_20 = b"Desktop Hotspot".ljust(20, b' ')[:20]
-        description_19 = b"DMR Desktop App".ljust(19, b' ')[:19]
-        slots_1 = b"\x03"  # Both Slots enabled
-        url_124 = b"https://brandmeister.network".ljust(124, b' ')[:124]
-        software_id_40 = b"MMDVM".ljust(40, b'\x00')[:40]
-        package_id_40 = b"MMDVMHost".ljust(40, b'\x00')[:40]
+        """Builds and returns the exact 302-byte fixed-width ASCII RPTC repeater configuration packet from CDMRGateway::getConfig()"""
+        callsign_b = self.callsign.encode('ascii', errors='ignore').ljust(8, b' ')[:8]
+        rx_freq_b = f"{438800000:09d}".encode('ascii')[:9]
+        tx_freq_b = f"{438800000:09d}".encode('ascii')[:9]
+        power_b = f"{1:02d}".encode('ascii')[:2]
+        color_code_b = f"{1:02d}".encode('ascii')[:2]
+        lat_b = b"00.00000"[:8]
+        lon_b = b"000.00000"[:9]
+        height_b = f"{0:03d}".encode('ascii')[:3]
+        location_b = b"Desktop Hotspot".ljust(20, b' ')[:20]
+        description_b = b"DMR Desktop App".ljust(19, b' ')[:19]
+        slots_b = b"4"[:1]  # ASCII "4" = Simplex Hotspot capability in MMDVMHost/DMRGateway
+        url_b = b"https://brandmeister.network".ljust(124, b' ')[:124]
+        software_id_b = b"MMDVM".ljust(40, b' ')[:40]
+        package_id_b = b"MMDVMHost".ljust(40, b' ')[:40]
 
-        packet = (b"RPTC" + self.repeater_id + callsign_8 + rx_freq_4 + tx_freq_4 +
-                  power_1 + color_code_1 + lat_float + lon_float + height_2 +
-                  location_20 + description_19 + slots_1 + url_124 +
-                  software_id_40 + package_id_40)
+        packet = (b"RPTC" + self.repeater_id + callsign_b + rx_freq_b + tx_freq_b +
+                  power_b + color_code_b + lat_b + lon_b + height_b +
+                  location_b + description_b + slots_b + url_b +
+                  software_id_b + package_id_b)
         
-        assert len(packet) == 280, f"RPTC configuration packet must be exactly 280 bytes, got {len(packet)}"
+        assert len(packet) == 302, f"RPTC configuration packet must be exactly 302 bytes, got {len(packet)}"
         return packet
 
     def _send_config(self):
-        """Transmits the 280-byte binary RPTC repeater configuration packet built by build_rptc_packet()"""
+        """Transmits the 302-byte ASCII RPTC repeater configuration packet built by build_rptc_packet()"""
         try:
             packet = self.build_rptc_packet()
+            self._set_auth_state("WAITING_FOR_CONFIG_ACK")
             if self.sock and self.master_addr:
                 self.sock.sendto(packet, self.master_addr)
                 logging.info(f"RPTC sent to {self.master_addr} with exact length {len(packet)} bytes.")
@@ -277,9 +278,12 @@ class DMRClient:
 
             elif self.auth_state == "WAITING_FOR_AUTH_ACK":
                 logging.info("Authentication ACK received from master.")
+                self._send_config()
+
+            elif self.auth_state == "WAITING_FOR_CONFIG_ACK":
+                logging.info("Configuration ACK received from master.")
                 self.is_connected = True
                 self._set_auth_state("CONNECTED")
-                self._send_config()
                 if self.on_status_change:
                     self.on_status_change(True, "Connected")
 

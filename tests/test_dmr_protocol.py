@@ -29,27 +29,27 @@ def test_rptk_packet():
     assert rptk[4:8] == (311456001).to_bytes(4, 'big')
     assert rptk[8:] == auth_hash
 
-def test_production_build_rptc_packet_offsets_and_280_length():
+def test_production_build_rptc_packet_offsets_and_302_length():
     client = DMRClient(callsign="KE0CGB", dmr_id=3114560)
     packet = client.build_rptc_packet()
 
-    assert len(packet) == 280
+    assert len(packet) == 302
     assert packet[0:4] == b"RPTC"
     assert packet[4:8] == (311456001).to_bytes(4, 'big')
     assert packet[8:16] == b"KE0CGB  "
-    assert packet[16:20] == (438800000).to_bytes(4, 'big')
-    assert packet[20:24] == (438800000).to_bytes(4, 'big')
-    assert packet[24:25] == b"\x01"
-    assert packet[25:26] == b"\x01"
-    assert packet[26:30] == struct.pack('>f', 0.0)
-    assert packet[30:34] == struct.pack('>f', 0.0)
-    assert packet[34:36] == (0).to_bytes(2, 'big')
-    assert packet[36:56] == b"Desktop Hotspot     "
-    assert packet[56:75] == b"DMR Desktop App    "
-    assert packet[75:76] == b"\x03"
-    assert packet[76:200] == b"https://brandmeister.network".ljust(124, b' ')
-    assert packet[200:240] == b"MMDVM".ljust(40, b'\x00')
-    assert packet[240:280] == b"MMDVMHost".ljust(40, b'\x00')
+    assert packet[16:25] == b"438800000"
+    assert packet[25:34] == b"438800000"
+    assert packet[34:36] == b"01"
+    assert packet[36:38] == b"01"
+    assert packet[38:46] == b"00.00000"
+    assert packet[46:55] == b"000.00000"
+    assert packet[55:58] == b"000"
+    assert packet[58:78] == b"Desktop Hotspot     "
+    assert packet[78:97] == b"DMR Desktop App    "
+    assert packet[97:98] == b"4"  # ASCII "4" = Simplex Hotspot capability
+    assert packet[98:222] == b"https://brandmeister.network".ljust(124, b' ')
+    assert packet[222:262] == b"MMDVM".ljust(40, b' ')
+    assert packet[262:302] == b"MMDVMHost".ljust(40, b' ')
 
 def test_rf_frame_and_dmrd_envelope():
     encoder = DMREncoder(src_id=3114560, dst_id=9990, call_type="private")
@@ -104,9 +104,15 @@ def test_production_state_machine_with_simulated_master_packets():
     assert client.auth_state == "WAITING_FOR_AUTH_ACK"
     assert not client.is_connected
     
-    # Feed simulated Auth ACK packet into handle_master_packet -> transitions directly to CONNECTED
+    # Feed simulated Auth ACK packet into handle_master_packet -> sends 302b RPTC and transitions to WAITING_FOR_CONFIG_ACK
     auth_ack_pkt = b"RPTACK" + client.repeater_id
     client.handle_master_packet(auth_ack_pkt, client.master_addr)
+    assert client.auth_state == "WAITING_FOR_CONFIG_ACK"
+    assert not client.is_connected
+    
+    # Feed simulated Config ACK packet into handle_master_packet -> transitions to CONNECTED
+    config_ack_pkt = b"RPTACK" + client.repeater_id
+    client.handle_master_packet(config_ack_pkt, client.master_addr)
     assert client.auth_state == "CONNECTED"
     assert client.is_connected
 
