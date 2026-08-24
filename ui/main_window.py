@@ -35,7 +35,7 @@ class QLogHandler(logging.Handler):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("DMR Transceiver - Desktop Terminal")
+        self.setWindowTitle("DMR Transceiver v1.0.2 (Updated Handshake)")
         self.setMinimumSize(740, 580)
         
         # Thread-safe Signals Setup

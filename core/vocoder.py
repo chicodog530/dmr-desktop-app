@@ -33,9 +33,7 @@ class Vocoder:
                 logging.warning(f"Could not load native vocoder library {lib_path}: {e}")
 
     def __del__(self):
-        if self.lib and self.obj:
-            try: self.lib.destroy(self.obj)
-            except: pass
+        pass
 
     def reset(self):
         if self.lib and self.obj:
