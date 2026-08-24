@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+*.obj
 .DS_Store
 *.log
 create_shortcut.vbs

@@ -1,3 +1,5 @@
+import socket
+import hashlib
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, 
                              QLineEdit, QComboBox, QPushButton, QGroupBox, QLabel, QMessageBox)
 from PyQt6.QtCore import Qt
@@ -7,7 +9,7 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None, config=None):
         super().__init__(parent)
         self.setWindowTitle("DMR Transceiver Settings")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(540)
         self.config = config or {}
         
         self.init_ui()
@@ -22,7 +24,6 @@ class SettingsDialog(QDialog):
         self.combo_mic = QComboBox()
         self.combo_spk = QComboBox()
         
-        # Populate Audio Devices
         inputs, outputs = AudioEngine.get_devices()
         
         self.combo_mic.addItem("System Default Input", None)
@@ -33,7 +34,6 @@ class SettingsDialog(QDialog):
         for idx, name in outputs:
             self.combo_spk.addItem(f"{name}", idx)
             
-        # Select current config device if present
         saved_mic = self.config.get("input_device")
         saved_spk = self.config.get("output_device")
         
@@ -49,36 +49,42 @@ class SettingsDialog(QDialog):
         layout_audio.addRow(QLabel("Speaker Output:"), self.combo_spk)
         layout.addWidget(grp_audio)
 
-        # --- BrandMeister Account Credentials Group ---
-        grp_bm = QGroupBox("BrandMeister Account & Server")
+        # --- Network Master & Credentials Group ---
+        grp_bm = QGroupBox("Network Master & Standalone Credentials")
         layout_bm = QFormLayout(grp_bm)
         
         self.txt_callsign = QLineEdit(self.config.get("callsign", "KE0CGB"))
         self.txt_dmr_id = QLineEdit(str(self.config.get("dmr_id", "3114560")))
         
         self.combo_master = QComboBox()
+        self.combo_master.setEditable(True)
         masters = [
-            ("3102.master.brandmeister.network", "US Master 3102"),
-            ("3101.master.brandmeister.network", "US Master 3101"),
-            ("3103.master.brandmeister.network", "US Master 3103"),
-            ("3108.master.brandmeister.network", "US Master 3108"),
-            ("master.brandmeister.network", "Global Auto Master"),
+            ("3102.master.brandmeister.network", "BrandMeister US Master 3102"),
+            ("3103.master.brandmeister.network", "BrandMeister US Master 3103"),
+            ("tgif.network", "TGIF Network (tgif.network)"),
         ]
         for host, label in masters:
-            self.combo_master.addItem(f"{label} ({host})", host)
+            self.combo_master.addItem(f"{label}", host)
             
         saved_master = self.config.get("master_host", "3102.master.brandmeister.network")
         master_idx = self.combo_master.findData(saved_master)
-        if master_idx >= 0: self.combo_master.setCurrentIndex(master_idx)
+        if master_idx >= 0:
+            self.combo_master.setCurrentIndex(master_idx)
+        else:
+            self.combo_master.setCurrentText(str(saved_master))
         
         self.txt_password = QLineEdit(self.config.get("password", ""))
         self.txt_password.setEchoMode(QLineEdit.EchoMode.Password)
-        self.txt_password.setPlaceholderText("Hotspot Security Password (from BM Self-Service)")
+        self.txt_password.setPlaceholderText("Hotspot Security Password (from BrandMeister Self-Service)")
+        
+        btn_test_auth = QPushButton("🔑 Test Password Auth")
+        btn_test_auth.clicked.connect(self.test_password_auth)
         
         layout_bm.addRow(QLabel("Callsign:"), self.txt_callsign)
         layout_bm.addRow(QLabel("DMR ID:"), self.txt_dmr_id)
         layout_bm.addRow(QLabel("Master Server:"), self.combo_master)
         layout_bm.addRow(QLabel("Hotspot Password:"), self.txt_password)
+        layout_bm.addRow(QLabel("Auth Verification:"), btn_test_auth)
         
         layout.addWidget(grp_bm)
 
@@ -96,6 +102,56 @@ class SettingsDialog(QDialog):
         btn_layout.addWidget(btn_save)
         layout.addLayout(btn_layout)
 
+    def test_password_auth(self):
+        dmr_id_str = self.txt_dmr_id.text().strip()
+        password = self.txt_password.text().strip()
+        
+        host = self.combo_master.currentData() or self.combo_master.currentText().strip()
+        if "(" in host and ")" in host:
+            host = host.split("(")[-1].rstrip(")")
+            
+        if not dmr_id_str.isdigit() or len(dmr_id_str) < 6:
+            QMessageBox.warning(self, "Invalid DMR ID", "Please enter a valid numeric DMR ID.")
+            return
+
+        dmr_id = int(dmr_id_str)
+        repeater_id = (dmr_id * 100 + 1).to_bytes(4, 'big') if dmr_id < 100000000 else dmr_id.to_bytes(4, 'big')
+
+        try:
+            ip = socket.gethostbyname(host)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(2.5)
+            
+            sock.sendto(b"RPTL" + repeater_id, (ip, 62031))
+            data, _ = sock.recvfrom(2048)
+            
+            if not data.startswith(b"RPTACK") or len(data) < 10:
+                QMessageBox.warning(self, "Server Response", f"Unexpected server response: {data}")
+                sock.close()
+                return
+
+            salt = data[6:10]
+            auth_hash = hashlib.sha256(salt + password.encode('utf-8')).digest()
+            sock.sendto(b"RPTK" + repeater_id + auth_hash, (ip, 62031))
+            ack, _ = sock.recvfrom(2048)
+            sock.close()
+
+            if ack.startswith(b"RPTACK") or ack.startswith(b"MSTA"):
+                QMessageBox.information(self, "Authentication Success", f"✅ Password ACCEPTED by {host}!")
+            elif ack.startswith(b"MSTNAK") or ack.startswith(b"RPTNAK"):
+                QMessageBox.warning(
+                    self, 
+                    "Authentication Failed (MSTNAK)", 
+                    f"❌ Password REJECTED by {host} (MSTNAK).\n\n"
+                    "BrandMeister requires your Hotspot Security Password.\n"
+                    "Please log into https://brandmeister.network/?page=selfservice\n"
+                    "go to Self Service -> Hotspot Security, set your password, and enter it here."
+                )
+            else:
+                QMessageBox.warning(self, "Auth Test Response", f"Server responded with: {ack}")
+        except Exception as e:
+            QMessageBox.critical(self, "Connection Error", f"Could not test connection to {host}: {e}")
+
     def save_settings(self):
         callsign = self.txt_callsign.text().strip().upper()
         dmr_id_str = self.txt_dmr_id.text().strip()
@@ -112,7 +168,11 @@ class SettingsDialog(QDialog):
         self.config["dmr_id"] = int(dmr_id_str)
         self.config["input_device"] = self.combo_mic.currentData()
         self.config["output_device"] = self.combo_spk.currentData()
-        self.config["master_host"] = self.combo_master.currentData()
+        
+        selected_master = self.combo_master.currentData()
+        if not selected_master:
+            selected_master = self.combo_master.currentText().strip()
+        self.config["master_host"] = selected_master
         self.config["password"] = self.txt_password.text().strip()
         
         self.accept()
