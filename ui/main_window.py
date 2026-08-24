@@ -255,15 +255,17 @@ class MainWindow(QMainWindow):
     def connect_network(self):
         self.lbl_status.setText("CONNECTING...")
         self.lbl_status.setStyleSheet("background-color: #d29922; color: #ffffff; padding: 4px 10px; border-radius: 4px; font-weight: bold;")
+        self.btn_connect.setText("Disconnect")
         self.client.connect()
 
     def toggle_connection(self):
         if self.client.running:
             self.client.disconnect()
+            self.lbl_status.setText("DISCONNECTED")
+            self.lbl_status.setStyleSheet("background-color: #da3633; color: #ffffff; padding: 4px 10px; border-radius: 4px; font-weight: bold;")
             self.btn_connect.setText("Connect")
         else:
             self.connect_network()
-            self.btn_connect.setText("Disconnect")
 
     def handle_status_change(self, is_connected, message):
         QTimer.singleShot(0, lambda: self._update_status_ui(is_connected, message))
