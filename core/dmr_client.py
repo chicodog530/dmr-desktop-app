@@ -13,37 +13,43 @@ class DMRClient:
     def __init__(self, callsign="KE0CGB", dmr_id=3114560, master_host="3102.master.brandmeister.network", master_port=62031, password="", vocoder=None, on_rx_voice=None, on_status_change=None):
         self.callsign = callsign.upper()
         self.dmr_id = int(dmr_id)
-        
+
         if self.dmr_id < 100000000:
             self.repeater_id = (self.dmr_id * 100 + 1).to_bytes(4, 'big')
         else:
             self.repeater_id = self.dmr_id.to_bytes(4, 'big')
-            
+
         self.master_host = master_host
         self.master_port = int(master_port)
         self.password = password
-        
+
         self.vocoder = vocoder
         self.on_rx_voice = on_rx_voice
         self.on_status_change = on_status_change
-        
+
         self.sock = None
         self.master_addr = None
         self.is_connected = False
         self.running = False
         self.use_ws = False
         self.auth_state = "DISCONNECTED"
-        
+        self.last_disconnect_reason = ""
+
+        self.last_tx_packet = None
+        self.last_tx_time = 0.0
+        self.retry_count = 0
+        self.last_rx_time = 0.0
+
         self.thread_rx = None
         self.thread_ping = None
         self.tx_thread = None
         self.thread_ws = None
-        
+
         self.ws_loop = None
         self.ws = None
-        
+
         self.encoder = DMREncoder(src_id=self.dmr_id, dst_id=9990, call_type="private")
-        
+
         self.tx_active = False
         self.tx_seq = 0
         self.burst_idx = 0
@@ -72,12 +78,17 @@ class DMRClient:
             time.sleep(0.2)
         self.running = True
         self.is_connected = False
+        self.last_disconnect_reason = ""
+        self.retry_count = 0
+        self.last_tx_packet = None
+        self.last_tx_time = 0.0
+        self.last_rx_time = time.time()
         self._set_auth_state("DISCONNECTED")
-        
-        is_ws = (self.master_host.startswith("ws://") or 
-                 self.master_host.startswith("wss://") or 
+
+        is_ws = (self.master_host.startswith("ws://") or
+                 self.master_host.startswith("wss://") or
                  self.master_port == 8081)
-                 
+
         if is_ws:
             self.use_ws = True
             self.thread_ws = threading.Thread(target=self._ws_loop, daemon=True)
@@ -94,27 +105,29 @@ class DMRClient:
                 logging.info(f"UDP Socket bound on port {self.sock.getsockname()[1]}, target {self.master_addr}")
             except Exception as e:
                 logging.error(f"DNS lookup or socket bind failed for {self.master_host}: {e}")
-                if self.on_status_change: self.on_status_change(False, f"Socket Error: {e}")
+                self.last_disconnect_reason = f"Socket Error: {e}"
+                if self.on_status_change: self.on_status_change(False, self.last_disconnect_reason)
                 self.running = False
                 return
 
             self.thread_rx = threading.Thread(target=self._rx_loop, daemon=True)
             self.thread_rx.start()
-            
+
             self.thread_ping = threading.Thread(target=self._ping_loop, daemon=True)
             self.thread_ping.start()
-            
+
             self._send_login()
 
-    def disconnect(self):
+    def disconnect(self, reason="Disconnected"):
         self.running = False
         self.is_connected = False
+        self.last_disconnect_reason = reason
         self._set_auth_state("DISCONNECTED")
         if self.sock:
             try: self.sock.close()
             except: pass
             self.sock = None
-        if self.on_status_change: self.on_status_change(False, "Disconnected")
+        if self.on_status_change: self.on_status_change(False, reason)
 
     def _ws_loop(self):
         try:
@@ -129,7 +142,7 @@ class DMRClient:
             url = self.master_host
             if not url.startswith("ws://") and not url.startswith("wss://"):
                 url = f"ws://{self.master_host}:{self.master_port}"
-                
+
             logging.info(f"Connecting to YWD Hotspot Audio Bridge at {url}...")
             try:
                 async with websockets.connect(url) as ws:
@@ -138,7 +151,7 @@ class DMRClient:
                     self._set_auth_state("CONNECTED")
                     logging.info("YWD Hotspot WebSocket Bridge Connected!")
                     if self.on_status_change: self.on_status_change(True, "Connected (YWD Hotspot Bridge)")
-                    
+
                     while self.running:
                         msg = await ws.recv()
                         if isinstance(msg, str):
@@ -174,24 +187,76 @@ class DMRClient:
         try:
             self._set_auth_state("WAITING_FOR_SALT")
             rptl_pkt = b"RPTL" + self.repeater_id
+            self.last_tx_packet = rptl_pkt
+            self.last_tx_time = time.time()
+            self.retry_count = 0
+
             if self.sock and self.master_addr:
                 self.sock.sendto(rptl_pkt, self.master_addr)
-            logging.info(f"RPTL sent to {self.master_addr} with Repeater ID: {self.repeater_id.hex()}")
+            logging.info(f"TX RPTL len={len(rptl_pkt)} target={self.master_addr}")
         except Exception as e:
             logging.error(f"Failed to send RPTL login: {e}")
 
     def _ping_loop(self):
-        """Send 11-byte RPTPING keepalive ping every 5 seconds only after state is CONNECTED"""
+        """Monitors connected health, sends RPTPING every 5s, and handles handshake retransmissions"""
+        last_ping_time = 0.0
         while self.running:
-            time.sleep(5)
-            if self.sock and self.running and self.is_connected and self.auth_state == "CONNECTED":
-                try:
-                    ping_pkt = b"RPTPING" + self.repeater_id
-                    assert len(ping_pkt) == 11, f"RPTPING packet length must be 11, got {len(ping_pkt)}"
-                    self.sock.sendto(ping_pkt, self.master_addr)
-                    logging.debug(f"Sent 11-byte RPTPING keepalive ping to {self.master_addr}")
-                except Exception as e:
-                    logging.debug(f"RPTPING ping error: {e}")
+            time.sleep(1.0)
+            now = time.time()
+
+            if not self.running: break
+
+            # --- Handshake Retransmission Logic ---
+            if self.auth_state in ["WAITING_FOR_SALT", "WAITING_FOR_AUTH_ACK", "WAITING_FOR_CONFIG_ACK"]:
+                if now - self.last_tx_time >= 10.0:
+                    if self.retry_count < 3:
+                        self.retry_count += 1
+                        self.last_tx_time = now
+                        if self.last_tx_packet and self.sock and self.master_addr:
+                            try:
+                                self.sock.sendto(self.last_tx_packet, self.master_addr)
+                                logging.info(f"Retransmitting handshake packet for state {self.auth_state} (retry {self.retry_count}/3)")
+                            except Exception as retrans_err:
+                                logging.error(f"Retransmit error: {retrans_err}")
+                    else:
+                        logging.warning(f"Handshake timed out in state {self.auth_state} after 3 retries.")
+                        self.last_disconnect_reason = "Handshake Timed Out (Server Unresponsive)"
+                        self.is_connected = False
+                        self._set_auth_state("DISCONNECTED")
+                        if self.on_status_change:
+                            self.on_status_change(False, self.last_disconnect_reason)
+                        # Backoff and reconnect
+                        time.sleep(5.0)
+                        if self.running:
+                            self.connect()
+                        return
+
+            # --- Connected Session Health Check & Keepalive ---
+            elif self.auth_state == "CONNECTED" and self.is_connected:
+                # Send RPTPING every 5 seconds
+                if now - last_ping_time >= 5.0:
+                    last_ping_time = now
+                    try:
+                        ping_pkt = b"RPTPING" + self.repeater_id
+                        assert len(ping_pkt) == 11, f"RPTPING packet length must be 11, got {len(ping_pkt)}"
+                        if self.sock and self.master_addr:
+                            self.sock.sendto(ping_pkt, self.master_addr)
+                            logging.info(f"TX RPTPING len={len(ping_pkt)}")
+                    except Exception as e:
+                        logging.debug(f"RPTPING error: {e}")
+
+                # 60-Second RX Timeout Check
+                if now - self.last_rx_time >= 60.0:
+                    logging.warning("Connected session timeout: No valid master response received for 60 seconds.")
+                    self.last_disconnect_reason = "Connection Timed Out (No response for 60s)"
+                    self.is_connected = False
+                    self._set_auth_state("DISCONNECTED")
+                    if self.on_status_change:
+                        self.on_status_change(False, self.last_disconnect_reason)
+                    time.sleep(5.0)
+                    if self.running:
+                        self.connect()
+                    return
 
     def build_rptc_packet(self):
         """Builds and returns the exact 302-byte fixed-width ASCII RPTC repeater configuration packet from CDMRGateway::getConfig()"""
@@ -214,7 +279,7 @@ class DMRClient:
                   power_b + color_code_b + lat_b + lon_b + height_b +
                   location_b + description_b + slots_b + url_b +
                   software_id_b + package_id_b)
-        
+
         assert len(packet) == 302, f"RPTC configuration packet must be exactly 302 bytes, got {len(packet)}"
         return packet
 
@@ -222,73 +287,85 @@ class DMRClient:
         """Transmits the 302-byte ASCII RPTC repeater configuration packet built by build_rptc_packet()"""
         try:
             packet = self.build_rptc_packet()
+            self.last_tx_packet = packet
+            self.last_tx_time = time.time()
+            self.retry_count = 0
+
             self._set_auth_state("WAITING_FOR_CONFIG_ACK")
             if self.sock and self.master_addr:
                 self.sock.sendto(packet, self.master_addr)
-                logging.info(f"RPTC sent to {self.master_addr} with exact length {len(packet)} bytes.")
+            logging.info(f"TX RPTC len={len(packet)} state=WAITING_FOR_CONFIG_ACK")
         except Exception as e:
             logging.error(f"Failed to send RPTC configuration packet: {e}")
 
     def handle_master_packet(self, data, addr=None):
         """Processes an incoming UDP packet from Master server through the production state machine"""
         import dmr_utils3.decode as dmr_dec
-        
+
         if not data or len(data) < 4: return
-        
+
         # Ignore UDP packets not received from the selected master address
         if addr and self.master_addr and (addr[0] != self.master_addr[0] or addr[1] != self.master_addr[1]):
             logging.debug(f"Ignoring UDP packet from unselected sender: {addr}")
             return
 
         prefix = data[:4]
-        logging.info(f"UDP packet received from master: prefix={prefix} length={len(data)}")
 
         if data.startswith(b"MSTPONG") or data.startswith(b"RPTPONG"):
-            logging.debug("MSTPONG keepalive response received from master.")
+            logging.info(f"RX MSTPONG len={len(data)}")
+            self.last_rx_time = time.time()
 
         elif data.startswith(b"MSTCL") or data.startswith(b"RPTCL"):
-            logging.warning(f"Master closed connection in state {self.auth_state}: hex={data[:16].hex()}")
+            logging.warning(f"RX MSTCL state={self.auth_state} hex={data[:16].hex()}")
+            self.last_disconnect_reason = "Master Closed Connection (MSTCL)"
             self.is_connected = False
             self._set_auth_state("DISCONNECTED")
             if self.on_status_change:
-                self.on_status_change(False, "Master closed connection")
+                self.on_status_change(False, self.last_disconnect_reason)
 
-        elif data.startswith(b"RPTNAK") or data.startswith(b"MSTN"):
-            logging.warning("RPTNAK/MSTNAK response received from master.")
+        elif data.startswith(b"MSTNAK") or data.startswith(b"RPTNAK"):
+            logging.warning(f"RX MSTNAK state={self.auth_state} hex={data[:16].hex()}")
+            self.last_disconnect_reason = f"Master NAK in state {self.auth_state} (Password or ID rejected)"
             self.is_connected = False
             self._set_auth_state("FAILED")
             if self.on_status_change:
-                self.on_status_change(False, "Auth Failed / Master NAK")
+                self.on_status_change(False, self.last_disconnect_reason)
 
-        elif data.startswith(b"RPTACK") or data.startswith(b"MSTA") or data.startswith(b"RPTA"):
+        elif data.startswith(b"RPTACK"):
             if self.auth_state == "WAITING_FOR_SALT":
                 if len(data) >= 10:
                     salt = data[6:10]
-                    logging.info("Salt challenge received from master.")
+                    logging.info(f"RX RPTACK len={len(data)} state=WAITING_FOR_SALT")
                     pw_bytes = self.password.encode('utf-8')
                     auth_hash = hashlib.sha256(salt + pw_bytes).digest()
                     rptk_pkt = b"RPTK" + self.repeater_id + auth_hash
-                    
+
+                    self.last_tx_packet = rptk_pkt
+                    self.last_tx_time = time.time()
+                    self.retry_count = 0
+
                     self._set_auth_state("WAITING_FOR_AUTH_ACK")
                     if self.sock and self.master_addr:
                         self.sock.sendto(rptk_pkt, self.master_addr)
-                    logging.info("Authentication packet (RPTK) sent to master.")
+                    logging.info(f"TX RPTK len={len(rptk_pkt)} state=WAITING_FOR_AUTH_ACK")
                 else:
-                    logging.warning(f"Unexpected short salt packet format: hex={data[:16].hex()}")
+                    logging.warning(f"Unexpected short RPTACK salt packet: hex={data[:16].hex()}")
 
             elif self.auth_state == "WAITING_FOR_AUTH_ACK":
-                logging.info("Authentication ACK received from master.")
+                logging.info(f"RX RPTACK state=WAITING_FOR_AUTH_ACK")
                 self._send_config()
 
             elif self.auth_state == "WAITING_FOR_CONFIG_ACK":
-                logging.info("Configuration ACK received from master.")
+                logging.info(f"RX RPTACK state=WAITING_FOR_CONFIG_ACK CONNECTED")
                 self.is_connected = True
+                self.last_rx_time = time.time()
                 self._set_auth_state("CONNECTED")
                 if self.on_status_change:
                     self.on_status_change(True, "Connected")
 
             elif self.auth_state == "CONNECTED":
-                logging.debug("RPTACK received while CONNECTED.")
+                logging.debug(f"RX RPTACK while CONNECTED")
+                self.last_rx_time = time.time()
 
             else:
                 logging.warning(f"Unexpected RPTACK in state {self.auth_state}: hex={data[:16].hex()}")
@@ -300,9 +377,10 @@ class DMRClient:
             b15 = data[15]
             stream_id = int.from_bytes(data[16:20], 'big')
             is_voice = (b15 & 0x20) == 0
-            
-            logging.info(f"Incoming DMRD: seq={seq} src={src_id} dst={dst_id} flags=0x{b15:02x} stream_id=0x{stream_id:08x} length={len(data)}")
-            
+            self.last_rx_time = time.time()
+
+            logging.info(f"RX DMRD len={len(data)} seq={seq} src={src_id} dst={dst_id} flags=0x{b15:02x} stream_id=0x{stream_id:08x}")
+
             if is_voice:
                 rf_frame = data[20:53]
                 try:
@@ -339,7 +417,7 @@ class DMRClient:
     def start_tx(self, tg_id, call_type=None):
         if not self.is_connected or self.tx_active: return
         self.tx_active = True
-        
+
         target_tg = int(tg_id)
         if target_tg == 9990:
             effective_call_type = "private"
@@ -355,20 +433,20 @@ class DMRClient:
         else:
             self.encoder.dst_id = target_tg
             self.encoder.call_type = effective_call_type
-            
+
             sid = self.encoder.generate_new_stream_id()
             logging.info(f"Starting new voice transmission to TG {target_tg} ({effective_call_type}) with stream ID 0x{sid:08x}")
-            
+
             self.tx_seq = 0
             self.burst_idx = 0
             self.tx_queue = queue.Queue()
-            
+
             self.tx_thread = threading.Thread(target=self._tx_worker_loop, daemon=True)
             self.tx_thread.start()
 
     def process_tx_pcm(self, pcm_floats):
         if not self.tx_active: return
-        
+
         if getattr(self, "use_ws", False):
             if hasattr(self, "ws_loop") and self.ws_loop:
                 raw_bytes = struct.pack(f"<{len(pcm_floats)}f", *pcm_floats)
@@ -384,7 +462,7 @@ class DMRClient:
     def _tx_worker_loop(self):
         sid = self.encoder.stream_id
         logging.info(f"Starting DMR TX Worker Stream to TG {self.encoder.dst_id} ({self.encoder.call_type}) stream_id=0x{sid:08x}...")
-        
+
         # 1. Voice Header (Send 2 headers)
         hdr = self.encoder.generate_voice_header()
         for _ in range(2):
