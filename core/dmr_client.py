@@ -51,21 +51,26 @@ class DMRClient:
         self.encoder.src_id = self.dmr_id
 
     def connect(self):
-        if self.running: return
+        if self.running:
+            self.disconnect()
+            time.sleep(0.2)
         self.running = True
         
         try:
             ip = socket.gethostbyname(self.master_host)
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("0.0.0.0", 0))
             self.sock.settimeout(2.0)
             self.master_addr = (ip, self.master_port)
+            logging.info(f"UDP Socket initialized and bound on port {self.sock.getsockname()[1]}")
         except Exception as e:
-            logging.error(f"DNS lookup failed for {self.master_host}: {e}")
-            if self.on_status_change: self.on_status_change(False, f"DNS Error: {e}")
+            logging.error(f"DNS lookup or socket bind failed for {self.master_host}: {e}")
+            if self.on_status_change: self.on_status_change(False, f"Socket Error: {e}")
             self.running = False
             return
 
-        # Start background receiver and login
+        # Start background receiver first so it is listening before login is sent
         self.thread_rx = threading.Thread(target=self._rx_loop, daemon=True)
         self.thread_rx.start()
         
