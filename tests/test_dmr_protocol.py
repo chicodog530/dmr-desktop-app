@@ -134,11 +134,11 @@ def test_full_handshake_with_mock_socket_outgoing_bytes():
     expected_hash = hashlib.sha256(salt + test_password.encode('utf-8')).digest()
     assert rptk_sent[8:] == expected_hash
 
-    # Step 3: Feed Master Password RPTACK (b"RPTACK" + repeater_id = 10 bytes)
+    # Step 3: Feed Master Password RPTACK -> State becomes CONNECTED and RPTC is sent
     auth_ack = b"RPTACK" + client.repeater_id
     client.handle_master_packet(auth_ack, client.master_addr)
-    assert client.auth_state == "WAITING_FOR_CONFIG_ACK"
-    assert not client.is_connected
+    assert client.auth_state == "CONNECTED"
+    assert client.is_connected
     assert len(mock_sock.sent_packets) == 3
 
     rptc_sent, addr3 = mock_sock.sent_packets[2]
@@ -146,12 +146,6 @@ def test_full_handshake_with_mock_socket_outgoing_bytes():
     assert rptc_sent[:4] == b"RPTC"
     assert rptc_sent[4:8] == client.repeater_id
     assert rptc_sent[97:98] == b"4"  # ASCII 4
-
-    # Step 4: Feed Master Config RPTACK -> State becomes CONNECTED
-    config_ack = b"RPTACK" + client.repeater_id
-    client.handle_master_packet(config_ack, client.master_addr)
-    assert client.auth_state == "CONNECTED"
-    assert client.is_connected
 
 def test_stream_id_retention_across_transmission():
     encoder = DMREncoder(src_id=3114560, dst_id=9990, call_type="private")

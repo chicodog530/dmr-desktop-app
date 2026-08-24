@@ -207,7 +207,7 @@ class DMRClient:
             if not self.running: break
 
             # --- Handshake Retransmission Logic ---
-            if self.auth_state in ["WAITING_FOR_SALT", "WAITING_FOR_AUTH_ACK", "WAITING_FOR_CONFIG_ACK"]:
+            if self.auth_state in ["WAITING_FOR_SALT", "WAITING_FOR_AUTH_ACK"]:
                 if now - self.last_tx_time >= 10.0:
                     if self.retry_count < 3:
                         self.retry_count += 1
@@ -287,14 +287,9 @@ class DMRClient:
         """Transmits the 302-byte ASCII RPTC repeater configuration packet built by build_rptc_packet()"""
         try:
             packet = self.build_rptc_packet()
-            self.last_tx_packet = packet
-            self.last_tx_time = time.time()
-            self.retry_count = 0
-
-            self._set_auth_state("WAITING_FOR_CONFIG_ACK")
             if self.sock and self.master_addr:
                 self.sock.sendto(packet, self.master_addr)
-            logging.info(f"TX RPTC len={len(packet)} state=WAITING_FOR_CONFIG_ACK")
+            logging.info(f"TX RPTC len={len(packet)}")
         except Exception as e:
             logging.error(f"Failed to send RPTC configuration packet: {e}")
 
@@ -324,12 +319,16 @@ class DMRClient:
                 self.on_status_change(False, self.last_disconnect_reason)
 
         elif data.startswith(b"MSTNAK") or data.startswith(b"RPTNAK"):
-            logging.warning(f"RX MSTNAK state={self.auth_state} hex={data[:16].hex()}")
-            self.last_disconnect_reason = f"Master NAK in state {self.auth_state} (Password or ID rejected)"
-            self.is_connected = False
-            self._set_auth_state("FAILED")
-            if self.on_status_change:
-                self.on_status_change(False, self.last_disconnect_reason)
+            if self.auth_state == "CONNECTED":
+                logging.info(f"RX MSTNAK state=CONNECTED hex={data[:16].hex()} (RPTC telemetry ignored by master; active session maintained)")
+                self.last_rx_time = time.time()
+            else:
+                logging.warning(f"RX MSTNAK state={self.auth_state} hex={data[:16].hex()}")
+                self.last_disconnect_reason = f"Master NAK in state {self.auth_state} (Password or ID rejected)"
+                self.is_connected = False
+                self._set_auth_state("FAILED")
+                if self.on_status_change:
+                    self.on_status_change(False, self.last_disconnect_reason)
 
         elif data.startswith(b"RPTACK"):
             if self.auth_state == "WAITING_FOR_SALT":
@@ -352,16 +351,13 @@ class DMRClient:
                     logging.warning(f"Unexpected short RPTACK salt packet: hex={data[:16].hex()}")
 
             elif self.auth_state == "WAITING_FOR_AUTH_ACK":
-                logging.info(f"RX RPTACK state=WAITING_FOR_AUTH_ACK")
-                self._send_config()
-
-            elif self.auth_state == "WAITING_FOR_CONFIG_ACK":
-                logging.info(f"RX RPTACK state=WAITING_FOR_CONFIG_ACK CONNECTED")
+                logging.info(f"RX RPTACK state=WAITING_FOR_AUTH_ACK -> CONNECTED")
                 self.is_connected = True
                 self.last_rx_time = time.time()
                 self._set_auth_state("CONNECTED")
                 if self.on_status_change:
                     self.on_status_change(True, "Connected")
+                self._send_config()
 
             elif self.auth_state == "CONNECTED":
                 logging.debug(f"RX RPTACK while CONNECTED")
