@@ -3,6 +3,10 @@ import threading
 import time
 import logging
 import struct
+import queue
+import json
+import hashlib
+import asyncio
 from .dmr_encoder import DMREncoder
 
 class DMRClient:
@@ -10,7 +14,6 @@ class DMRClient:
         self.callsign = callsign.upper()
         self.dmr_id = int(dmr_id)
         
-        # Virtual Hotspot ID: <dmr_id>01 (e.g. 3114560 -> 311456001)
         if self.dmr_id < 100000000:
             self.repeater_id = (self.dmr_id * 100 + 1).to_bytes(4, 'big')
         else:
@@ -25,18 +28,26 @@ class DMRClient:
         self.on_status_change = on_status_change
         
         self.sock = None
+        self.master_addr = None
         self.is_connected = False
         self.running = False
+        self.use_ws = False
+        self.auth_state = "DISCONNECTED"
         
         self.thread_rx = None
         self.thread_ping = None
+        self.tx_thread = None
+        self.thread_ws = None
+        
+        self.ws_loop = None
+        self.ws = None
         
         self.encoder = DMREncoder(src_id=self.dmr_id, dst_id=9990, call_type="private")
         
         self.tx_active = False
         self.tx_seq = 0
         self.burst_idx = 0
-        self.tx_pcm_buffer = []
+        self.tx_queue = queue.Queue()
 
     def set_credentials(self, callsign, dmr_id, master_host, master_port, password):
         self.callsign = callsign.upper()
@@ -50,202 +61,387 @@ class DMRClient:
         self.password = password
         self.encoder.src_id = self.dmr_id
 
+    def _set_auth_state(self, new_state):
+        old_state = getattr(self, "auth_state", "DISCONNECTED")
+        self.auth_state = new_state
+        logging.info(f"[STATE] Handshake State Transition: {old_state} -> {new_state}")
+
     def connect(self):
         if self.running:
             self.disconnect()
             time.sleep(0.2)
         self.running = True
+        self.is_connected = False
+        self._set_auth_state("DISCONNECTED")
         
-        try:
-            ip = socket.gethostbyname(self.master_host)
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.sock.bind(("0.0.0.0", 0))
-            self.sock.settimeout(2.0)
-            self.master_addr = (ip, self.master_port)
-            logging.info(f"UDP Socket initialized and bound on port {self.sock.getsockname()[1]}")
-        except Exception as e:
-            logging.error(f"DNS lookup or socket bind failed for {self.master_host}: {e}")
-            if self.on_status_change: self.on_status_change(False, f"Socket Error: {e}")
-            self.running = False
-            return
+        is_ws = (self.master_host.startswith("ws://") or 
+                 self.master_host.startswith("wss://") or 
+                 self.master_port == 8081)
+                 
+        if is_ws:
+            self.use_ws = True
+            self.thread_ws = threading.Thread(target=self._ws_loop, daemon=True)
+            self.thread_ws.start()
+        else:
+            self.use_ws = False
+            try:
+                ip = socket.gethostbyname(self.master_host)
+                self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self.sock.bind(("0.0.0.0", 0))
+                self.sock.settimeout(2.0)
+                self.master_addr = (ip, self.master_port)
+                logging.info(f"UDP Socket bound on port {self.sock.getsockname()[1]}, target {self.master_addr}")
+            except Exception as e:
+                logging.error(f"DNS lookup or socket bind failed for {self.master_host}: {e}")
+                if self.on_status_change: self.on_status_change(False, f"Socket Error: {e}")
+                self.running = False
+                return
 
-        # Start background receiver first so it is listening before login is sent
-        self.thread_rx = threading.Thread(target=self._rx_loop, daemon=True)
-        self.thread_rx.start()
-        
-        self.thread_ping = threading.Thread(target=self._ping_loop, daemon=True)
-        self.thread_ping.start()
-        
-        self._send_login()
+            self.thread_rx = threading.Thread(target=self._rx_loop, daemon=True)
+            self.thread_rx.start()
+            
+            self.thread_ping = threading.Thread(target=self._ping_loop, daemon=True)
+            self.thread_ping.start()
+            
+            self._send_login()
 
     def disconnect(self):
         self.running = False
         self.is_connected = False
+        self._set_auth_state("DISCONNECTED")
         if self.sock:
             try: self.sock.close()
             except: pass
             self.sock = None
         if self.on_status_change: self.on_status_change(False, "Disconnected")
 
+    def _ws_loop(self):
+        try:
+            import websockets
+        except ImportError:
+            logging.error("websockets package missing! Run 'pip install websockets'")
+            if self.on_status_change: self.on_status_change(False, "Missing websockets package")
+            return
+
+        async def run_client():
+            self.ws_loop = asyncio.get_running_loop()
+            url = self.master_host
+            if not url.startswith("ws://") and not url.startswith("wss://"):
+                url = f"ws://{self.master_host}:{self.master_port}"
+                
+            logging.info(f"Connecting to YWD Hotspot Audio Bridge at {url}...")
+            try:
+                async with websockets.connect(url) as ws:
+                    self.ws = ws
+                    self.is_connected = True
+                    self._set_auth_state("CONNECTED")
+                    logging.info("YWD Hotspot WebSocket Bridge Connected!")
+                    if self.on_status_change: self.on_status_change(True, "Connected (YWD Hotspot Bridge)")
+                    
+                    while self.running:
+                        msg = await ws.recv()
+                        if isinstance(msg, str):
+                            try:
+                                data = json.loads(msg)
+                                logging.info(f"YWD Hotspot WS Message: {data}")
+                            except Exception: pass
+                        elif isinstance(msg, bytes):
+                            try:
+                                count = len(msg) // 4
+                                floats = list(struct.unpack(f"<{count}f", msg))
+                                if floats and self.on_rx_voice:
+                                    self.on_rx_voice(0, 0, floats)
+                            except Exception as e:
+                                logging.error(f"Error unpacking WS PCM: {e}")
+            except Exception as e:
+                logging.error(f"YWD Hotspot WS Connection Error: {e}")
+                self.is_connected = False
+                self._set_auth_state("FAILED")
+                if self.on_status_change: self.on_status_change(False, f"YWD Hotspot WS Error: {e}")
+
+        asyncio.run(run_client())
+
+    async def _ws_send_json(self, payload):
+        if self.ws:
+            await self.ws.send(json.dumps(payload))
+
+    async def _ws_send_bytes(self, raw_bytes):
+        if self.ws:
+            await self.ws.send(raw_bytes)
+
     def _send_login(self):
-        """Send 8-byte Homebrew RPTL login request"""
         if not self.sock: return
         try:
-            # Exact 8-byte RPTL: b"RPTL" + repeater_id (4 bytes)
+            self._set_auth_state("WAITING_FOR_SALT")
             rptl_pkt = b"RPTL" + self.repeater_id
             self.sock.sendto(rptl_pkt, self.master_addr)
-            logging.info(f"Sent 8-byte RPTL Login to {self.master_addr} (Repeater ID: {self.repeater_id.hex()})")
+            logging.info(f"RPTL sent to {self.master_addr} with Repeater ID: {self.repeater_id.hex()}")
         except Exception as e:
             logging.error(f"Failed to send RPTL login: {e}")
 
     def _ping_loop(self):
-        """Send RPTK keepalive ping every 10 seconds or retry login if disconnected"""
+        """Send RPTP keepalive ping every 5 seconds only after configuration is acknowledged and state is CONNECTED"""
         while self.running:
-            time.sleep(10)
-            if self.sock and self.running:
+            time.sleep(5)
+            if self.sock and self.running and self.is_connected and self.auth_state == "CONNECTED":
                 try:
-                    if self.is_connected:
-                        # 8-byte keepalive ping: b"RPTP" + repeater_id
-                        ping_pkt = b"RPTP" + self.repeater_id
-                        self.sock.sendto(ping_pkt, self.master_addr)
-                    else:
-                        # Retry login if disconnected
-                        self._send_login()
+                    ping_pkt = b"RPTP" + self.repeater_id
+                    self.sock.sendto(ping_pkt, self.master_addr)
+                    logging.debug("Sent 8-byte RPTP keepalive ping")
                 except Exception as e:
-                    logging.debug(f"Ping/Login retry error: {e}")
+                    logging.debug(f"RPTP ping error: {e}")
+
+    def _send_config(self):
+        """Builds and transmits the fixed-width 302-byte Homebrew RPTC repeater configuration packet"""
+        if not self.sock: return
+        try:
+            callsign_b = self.callsign.encode('ascii', errors='ignore').ljust(8, b' ')[:8]
+            rx_freq_b = b"043880000"[:9]
+            tx_freq_b = b"043880000"[:9]
+            power_b = b"01"[:2]
+            color_code_b = b"01"[:2]
+            lat_b = b"00.00000"[:8]
+            lon_b = b"000.00000"[:9]
+            height_b = b"000"[:3]
+            location_b = b"Desktop Hotspot".ljust(20, b' ')[:20]
+            description_b = b"DMR Desktop App".ljust(19, b' ')[:19]
+            slots_b = b"3"[:1]  # 1 byte ASCII "3" = Slot 1 & Slot 2 enabled
+            url_b = b"https://brandmeister.network".ljust(124, b' ')[:124]
+            software_id_b = b"MMDVM".ljust(40, b' ')[:40]
+            package_id_b = b"MMDVMHost".ljust(40, b' ')[:40]
+
+            packet = (b"RPTC" + self.repeater_id + callsign_b + rx_freq_b + tx_freq_b +
+                      power_b + color_code_b + lat_b + lon_b + height_b +
+                      location_b + description_b + slots_b + url_b +
+                      software_id_b + package_id_b)
+            
+            assert len(packet) == 302, f"RPTC configuration packet must be exactly 302 bytes, got {len(packet)}"
+            
+            self._set_auth_state("WAITING_FOR_CONFIG_ACK")
+            self.sock.sendto(packet, self.master_addr)
+            logging.info(f"RPTC sent to {self.master_addr} with exact length {len(packet)} bytes.")
+        except Exception as e:
+            logging.error(f"Failed to send RPTC configuration packet: {e}")
 
     def _rx_loop(self):
-        """Receive incoming UDP packets from BrandMeister Master"""
+        """Receive incoming UDP packets and run the strict Homebrew authentication state machine"""
         import dmr_utils3.decode as dmr_dec
-        import hashlib
         
         while self.running:
             try:
                 data, addr = self.sock.recvfrom(2048)
                 if not data or len(data) < 4: continue
                 
-                if data.startswith(b"RPTACK") or data.startswith(b"MSTA") or data.startswith(b"RPTA"):
-                    if self.repeater_id in data or self.is_connected:
-                        # Login confirmed!
-                        if not self.is_connected:
-                            self.is_connected = True
-                            logging.info("BrandMeister Login ACKED! Connected.")
-                            if self.on_status_change: self.on_status_change(True, "Connected")
-                    elif len(data) >= 10:
-                        # Salt challenge received from BrandMeister: b"RPTACK" (6 bytes) + salt (4 bytes)
-                        salt = data[6:10]
-                        logging.info(f"Received BrandMeister Auth Salt: {salt.hex()}")
-                        
-                        # Compute SHA256(salt + password)
-                        pw_bytes = self.password.encode('utf-8')
-                        auth_hash = hashlib.sha256(salt + pw_bytes).digest()
-                        
-                        # Send 40-byte RPTK auth packet: b"RPTK" + repeater_id + auth_hash
-                        rptk_pkt = b"RPTK" + self.repeater_id + auth_hash
-                        self.sock.sendto(rptk_pkt, self.master_addr)
-                        logging.info("Sent 40-byte RPTK Authentication Hash to BrandMeister.")
-                            
-                elif data.startswith(b"RPTNAK") or data.startswith(b"MSTN"):
-                    logging.warning("BrandMeister NAK received! Incorrect Hotspot Password or DMR ID.")
+                # Ignore UDP packets not received from the selected master address
+                if self.master_addr and (addr[0] != self.master_addr[0] or addr[1] != self.master_addr[1]):
+                    logging.debug(f"Ignoring UDP packet from unselected sender: {addr}")
+                    continue
+
+                prefix = data[:4]
+                logging.info(f"UDP packet received from master: prefix={prefix} length={len(data)}")
+
+                if data.startswith(b"RPTNAK") or data.startswith(b"MSTN"):
+                    logging.warning("RPTNAK/MSTNAK response received from master.")
                     self.is_connected = False
-                    if self.on_status_change: self.on_status_change(False, "Auth Failed / Master NAK")
+                    self._set_auth_state("FAILED")
+                    if self.on_status_change:
+                        self.on_status_change(False, "Auth Failed / Master NAK")
+
+                elif data.startswith(b"RPTACK") or data.startswith(b"MSTA") or data.startswith(b"RPTA"):
+                    if self.auth_state == "WAITING_FOR_SALT":
+                        if len(data) >= 10:
+                            salt = data[6:10]
+                            logging.info("Salt challenge received from master.")
+                            pw_bytes = self.password.encode('utf-8')
+                            auth_hash = hashlib.sha256(salt + pw_bytes).digest()
+                            rptk_pkt = b"RPTK" + self.repeater_id + auth_hash
+                            
+                            self._set_auth_state("WAITING_FOR_AUTH_ACK")
+                            self.sock.sendto(rptk_pkt, self.master_addr)
+                            logging.info("Authentication packet (RPTK) sent to master.")
+                        else:
+                            logging.warning(f"Unexpected short salt packet format: hex={data[:16].hex()}")
+
+                    elif self.auth_state == "WAITING_FOR_AUTH_ACK":
+                        logging.info("Authentication ACK received from master.")
+                        self._send_config()
+
+                    elif self.auth_state == "WAITING_FOR_CONFIG_ACK":
+                        logging.info("Configuration ACK received from master.")
+                        self.is_connected = True
+                        self._set_auth_state("CONNECTED")
+                        if self.on_status_change:
+                            self.on_status_change(True, "Connected")
+
+                    elif self.auth_state == "CONNECTED":
+                        logging.debug("RPTACK received while CONNECTED.")
+
+                    else:
+                        logging.warning(f"Unexpected RPTACK in state {self.auth_state}: hex={data[:16].hex()}")
+
                 elif data.startswith(b"DMRD") and len(data) >= 53:
-                    # Voice Packet
+                    seq = data[4]
+                    src_id = int.from_bytes(data[5:8], 'big')
+                    dst_id = int.from_bytes(data[8:11], 'big')
                     b15 = data[15]
-                    is_voice = (b15 & 0x20) == 0  # Voice burst when Data Sync (0x20) is clear
+                    stream_id = int.from_bytes(data[16:20], 'big')
+                    is_voice = (b15 & 0x20) == 0
+                    
+                    logging.info(f"Incoming DMRD: seq={seq} src={src_id} dst={dst_id} flags=0x{b15:02x} stream_id=0x{stream_id:08x} length={len(data)}")
+                    
                     if is_voice:
-                        src_id = int.from_bytes(data[5:8], 'big')
-                        dst_id = int.from_bytes(data[8:11], 'big')
-                        
                         rf_frame = data[20:53]
-                        v = dmr_dec.voice(rf_frame)
-                        ambe_data = v['AMBE'][0].tobytes() + v['AMBE'][1].tobytes() + v['AMBE'][2].tobytes()
-                        
-                        if self.vocoder and ambe_data:
-                            all_pcm_floats = []
-                            for i in range(0, len(ambe_data), 9):
-                                frame = ambe_data[i:i+9]
-                                if len(frame) == 9:
-                                    pcm_ints = self.vocoder.decode_frame(frame)
-                                    if pcm_ints:
-                                        # 3.0x gain with clamping
-                                        all_pcm_floats.extend([min(1.0, max(-1.0, (x / 32768.0) * 3.0)) for x in pcm_ints])
-                            if all_pcm_floats and self.on_rx_voice:
-                                self.on_rx_voice(src_id, dst_id, all_pcm_floats)
+                        try:
+                            v = dmr_dec.voice(rf_frame)
+                            if 'AMBE' in v:
+                                ambe_data = v['AMBE'][0].tobytes() + v['AMBE'][1].tobytes() + v['AMBE'][2].tobytes()
+                                if self.vocoder and ambe_data:
+                                    all_pcm_floats = []
+                                    for i in range(0, len(ambe_data), 9):
+                                        frame = ambe_data[i:i+9]
+                                        if len(frame) == 9:
+                                            pcm_ints = self.vocoder.decode_frame(frame)
+                                            if pcm_ints:
+                                                all_pcm_floats.extend([min(1.0, max(-1.0, (x / 32768.0) * 3.0)) for x in pcm_ints])
+                                    if all_pcm_floats and self.on_rx_voice:
+                                        self.on_rx_voice(src_id, dst_id, all_pcm_floats)
+                        except Exception as decode_err:
+                            logging.debug(f"AMBE Decode error: {decode_err}")
+                else:
+                    logging.warning(f"Unexpected packet response from master: prefix={prefix} length={len(data)} hex={data[:16].hex()}")
             except socket.timeout:
                 continue
             except Exception as e:
                 if self.running:
                     logging.error(f"Error in RX loop: {e}")
 
-    def start_tx(self, tg_id, call_type="group"):
-        if not self.is_connected: return
-        self.encoder.dst_id = int(tg_id)
-        self.encoder.call_type = call_type
+    def start_tx(self, tg_id, call_type=None):
+        if not self.is_connected or self.tx_active: return
         self.tx_active = True
-        self.tx_seq = 0
-        self.burst_idx = 0
-        self.tx_pcm_buffer.clear()
         
-        # Send Voice Header
-        hdr = self.encoder.generate_voice_header()
-        pkt = self.encoder.pack_mmdvm_dmrd(hdr, 1, self.tx_seq, repeater_id=self.repeater_id)
-        self.sock.sendto(pkt, self.master_addr)
-        self.tx_seq = (self.tx_seq + 1) % 256
+        target_tg = int(tg_id)
+        if target_tg == 9990:
+            effective_call_type = "private"
+        else:
+            effective_call_type = call_type if call_type is not None else "group"
+
+        if getattr(self, "use_ws", False):
+            if hasattr(self, "ws_loop") and self.ws_loop:
+                asyncio.run_coroutine_threadsafe(
+                    self._ws_send_json({"type": "tx_start", "tg": target_tg, "call_type": effective_call_type}),
+                    self.ws_loop
+                )
+        else:
+            self.encoder.dst_id = target_tg
+            self.encoder.call_type = effective_call_type
+            
+            # Generate ONE stream ID for the complete transmission
+            sid = self.encoder.generate_new_stream_id()
+            logging.info(f"Starting new voice transmission to TG {target_tg} ({effective_call_type}) with stream ID 0x{sid:08x}")
+            
+            self.tx_seq = 0
+            self.burst_idx = 0
+            self.tx_queue = queue.Queue()
+            
+            self.tx_thread = threading.Thread(target=self._tx_worker_loop, daemon=True)
+            self.tx_thread.start()
 
     def process_tx_pcm(self, pcm_floats):
-        """Process mic Float32 PCM samples for TX"""
-        if not self.tx_active or not self.vocoder: return
+        if not self.tx_active: return
         
-        # Convert to int16 with 0.7x headroom
-        for f in pcm_floats:
-            s = int(f * 0.7 * 32767.0)
-            if s > 32767: s = 32767
-            if s < -32768: s = -32768
-            self.tx_pcm_buffer.append(s)
+        if getattr(self, "use_ws", False):
+            if hasattr(self, "ws_loop") and self.ws_loop:
+                raw_bytes = struct.pack(f"<{len(pcm_floats)}f", *pcm_floats)
+                asyncio.run_coroutine_threadsafe(self._ws_send_bytes(raw_bytes), self.ws_loop)
+        else:
+            if hasattr(self, 'tx_queue'):
+                for f in pcm_floats:
+                    s = int(f * 0.7 * 32767.0)
+                    if s > 32767: s = 32767
+                    if s < -32768: s = -32768
+                    self.tx_queue.put(s)
 
-        while len(self.tx_pcm_buffer) >= 480:
-            ambe_frames = []
-            for i in range(3):
-                chunk = self.tx_pcm_buffer[:160]
-                self.tx_pcm_buffer = self.tx_pcm_buffer[160:]
-                ambe = self.vocoder.encode_frame(chunk)
-                ambe_frames.append(ambe)
-
-            burst = self.encoder.generate_voice_burst(ambe_frames, self.burst_idx)
-            pkt = self.encoder.pack_mmdvm_dmrd(burst, 0, self.tx_seq, self.burst_idx, repeater_id=self.repeater_id)
+    def _tx_worker_loop(self):
+        sid = self.encoder.stream_id
+        logging.info(f"Starting DMR TX Worker Stream to TG {self.encoder.dst_id} ({self.encoder.call_type}) stream_id=0x{sid:08x}...")
+        
+        # 1. Voice Header (Send 2 headers)
+        hdr = self.encoder.generate_voice_header()
+        for _ in range(2):
+            pkt = self.encoder.pack_mmdvm_dmrd(hdr, 1, self.tx_seq, repeater_id=self.repeater_id, stream_id=sid)
+            assert len(pkt) == 55, f"DMRD packet length must be 55, got {len(pkt)}"
             if self.sock:
                 self.sock.sendto(pkt, self.master_addr)
+                logging.info(f"Outgoing DMRD [Voice Header]: seq={self.tx_seq} src={self.dmr_id} dst={self.encoder.dst_id} flags=0x{pkt[15]:02x} stream_id=0x{sid:08x} len={len(pkt)}")
             self.tx_seq = (self.tx_seq + 1) % 256
-            self.burst_idx = (self.burst_idx + 1) % 6
+            time.sleep(0.06)
+
+        pcm_buf = []
+        while self.tx_active or not self.tx_queue.empty():
+            try:
+                s = self.tx_queue.get(timeout=0.04)
+                pcm_buf.append(s)
+            except queue.Empty:
+                pass
+
+            while len(pcm_buf) >= 480:
+                ambe_frames = []
+                for i in range(3):
+                    chunk = pcm_buf[:160]
+                    pcm_buf = pcm_buf[160:]
+                    ambe = self.vocoder.encode_frame(chunk) if self.vocoder else (b"\x00"*9)
+                    ambe_frames.append(ambe)
+
+                burst = self.encoder.generate_voice_burst(ambe_frames, self.burst_idx)
+                pkt = self.encoder.pack_mmdvm_dmrd(burst, 0, self.tx_seq, self.burst_idx, repeater_id=self.repeater_id, stream_id=sid)
+                assert len(pkt) == 55, f"DMRD packet length must be 55, got {len(pkt)}"
+                if self.sock:
+                    self.sock.sendto(pkt, self.master_addr)
+                    logging.info(f"Outgoing DMRD [Voice Burst]: seq={self.tx_seq} src={self.dmr_id} dst={self.encoder.dst_id} flags=0x{pkt[15]:02x} stream_id=0x{sid:08x} len={len(pkt)}")
+                self.tx_seq = (self.tx_seq + 1) % 256
+                self.burst_idx = (self.burst_idx + 1) % 6
+                time.sleep(0.058)
+
+        if pcm_buf:
+            remainder = len(pcm_buf) % 480
+            if remainder > 0:
+                pcm_buf.extend([0] * (480 - remainder))
+            while len(pcm_buf) >= 480:
+                ambe_frames = []
+                for i in range(3):
+                    chunk = pcm_buf[:160]
+                    pcm_buf = pcm_buf[160:]
+                    ambe = self.vocoder.encode_frame(chunk) if self.vocoder else (b"\x00"*9)
+                    ambe_frames.append(ambe)
+                burst = self.encoder.generate_voice_burst(ambe_frames, self.burst_idx)
+                pkt = self.encoder.pack_mmdvm_dmrd(burst, 0, self.tx_seq, self.burst_idx, repeater_id=self.repeater_id, stream_id=sid)
+                assert len(pkt) == 55, f"DMRD packet length must be 55, got {len(pkt)}"
+                if self.sock:
+                    self.sock.sendto(pkt, self.master_addr)
+                    logging.info(f"Outgoing DMRD [Voice Burst Flush]: seq={self.tx_seq} src={self.dmr_id} dst={self.encoder.dst_id} flags=0x{pkt[15]:02x} stream_id=0x{sid:08x} len={len(pkt)}")
+                self.tx_seq = (self.tx_seq + 1) % 256
+                self.burst_idx = (self.burst_idx + 1) % 6
+                time.sleep(0.058)
+
+        # 3. Voice Terminator (Send 2 terminators)
+        term = self.encoder.generate_voice_terminator()
+        for _ in range(2):
+            pkt = self.encoder.pack_mmdvm_dmrd(term, 2, self.tx_seq, repeater_id=self.repeater_id, stream_id=sid)
+            assert len(pkt) == 55, f"DMRD packet length must be 55, got {len(pkt)}"
+            if self.sock:
+                self.sock.sendto(pkt, self.master_addr)
+                logging.info(f"Outgoing DMRD [Voice Terminator]: seq={self.tx_seq} src={self.dmr_id} dst={self.encoder.dst_id} flags=0x{pkt[15]:02x} stream_id=0x{sid:08x} len={len(pkt)}")
+            self.tx_seq = (self.tx_seq + 1) % 256
+            time.sleep(0.06)
+
+        logging.info("Finished DMR TX Worker Stream.")
 
     def stop_tx(self):
         if not self.tx_active: return
-        
-        # Flush remaining PCM
-        if self.tx_pcm_buffer and self.vocoder:
-            remainder = len(self.tx_pcm_buffer) % 480
-            if remainder > 0:
-                self.tx_pcm_buffer.extend([0] * (480 - remainder))
-            while len(self.tx_pcm_buffer) >= 480:
-                ambe_frames = []
-                for i in range(3):
-                    chunk = self.tx_pcm_buffer[:160]
-                    self.tx_pcm_buffer = self.tx_pcm_buffer[160:]
-                    ambe = self.vocoder.encode_frame(chunk)
-                    ambe_frames.append(ambe)
-                burst = self.encoder.generate_voice_burst(ambe_frames, self.burst_idx)
-                pkt = self.encoder.pack_mmdvm_dmrd(burst, 0, self.tx_seq, self.burst_idx, repeater_id=self.repeater_id)
-                if self.sock:
-                    self.sock.sendto(pkt, self.master_addr)
-                self.tx_seq = (self.tx_seq + 1) % 256
-                self.burst_idx = (self.burst_idx + 1) % 6
-
-        # Send Voice Terminator
-        term = self.encoder.generate_voice_terminator()
-        pkt = self.encoder.pack_mmdvm_dmrd(term, 2, self.tx_seq, repeater_id=self.repeater_id)
-        if self.sock:
-            self.sock.sendto(pkt, self.master_addr)
-        self.tx_seq = (self.tx_seq + 1) % 256
-        self.tx_active = False
+        if getattr(self, "use_ws", False):
+            if hasattr(self, "ws_loop") and self.ws_loop:
+                asyncio.run_coroutine_threadsafe(self._ws_send_json({"type": "tx_stop"}), self.ws_loop)
+            self.tx_active = False
+        else:
+            self.tx_active = False

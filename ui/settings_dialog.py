@@ -117,6 +117,13 @@ class SettingsDialog(QDialog):
         dmr_id = int(dmr_id_str)
         repeater_id = (dmr_id * 100 + 1).to_bytes(4, 'big') if dmr_id < 100000000 else dmr_id.to_bytes(4, 'big')
 
+        QMessageBox.warning(
+            self,
+            "Session Disruption Warning",
+            "Testing the same hotspot ID while the main client is connected may replace or disrupt the existing active session."
+        )
+
+        sock = None
         try:
             ip = socket.gethostbyname(host)
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -127,22 +134,24 @@ class SettingsDialog(QDialog):
             
             if not data.startswith(b"RPTACK") or len(data) < 10:
                 QMessageBox.warning(self, "Server Response", f"Unexpected server response: {data}")
-                sock.close()
                 return
 
             salt = data[6:10]
             auth_hash = hashlib.sha256(salt + password.encode('utf-8')).digest()
             sock.sendto(b"RPTK" + repeater_id + auth_hash, (ip, 62031))
             ack, _ = sock.recvfrom(2048)
-            sock.close()
 
             if ack.startswith(b"RPTACK") or ack.startswith(b"MSTA"):
-                QMessageBox.information(self, "Authentication Success", f"✅ Password ACCEPTED by {host}!")
+                QMessageBox.information(
+                    self, 
+                    "Authentication Success", 
+                    f"Password was accepted by {host}, but full RPTC registration and voice routing were not tested."
+                )
             elif ack.startswith(b"MSTNAK") or ack.startswith(b"RPTNAK"):
                 QMessageBox.warning(
                     self, 
                     "Authentication Failed (MSTNAK)", 
-                    f"❌ Password REJECTED by {host} (MSTNAK).\n\n"
+                    f"Password REJECTED by {host} (MSTNAK).\n\n"
                     "BrandMeister requires your Hotspot Security Password.\n"
                     "Please log into https://brandmeister.network/?page=selfservice\n"
                     "go to Self Service -> Hotspot Security, set your password, and enter it here."
@@ -151,6 +160,10 @@ class SettingsDialog(QDialog):
                 QMessageBox.warning(self, "Auth Test Response", f"Server responded with: {ack}")
         except Exception as e:
             QMessageBox.critical(self, "Connection Error", f"Could not test connection to {host}: {e}")
+        finally:
+            if sock:
+                try: sock.close()
+                except: pass
 
     def save_settings(self):
         callsign = self.txt_callsign.text().strip().upper()
