@@ -1,8 +1,8 @@
 import os
 import json
 import logging
-from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
-                             QLabel, QPushButton, QLineEdit, QSlider, QCheckBox, 
+from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+                             QLabel, QPushButton, QLineEdit, QSlider, QCheckBox,
                              QGroupBox, QStatusBar, QMessageBox, QFrame, QTabWidget,
                              QPlainTextEdit)
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
@@ -35,30 +35,38 @@ class QLogHandler(logging.Handler):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("DMR Transceiver v1.0.2 (Updated Handshake)")
+        self.setWindowTitle("DMR Transceiver v1.0.2")
         self.setMinimumSize(740, 580)
-        
+
         # Thread-safe Signals Setup
         self.log_signal = QLogSignal()
         self.log_signal.log_emitted.connect(self.append_log_message)
-        
+
         self.status_signal = QStatusSignal()
         self.status_signal.status_changed.connect(self._update_status_ui)
-        
+
+        self.config = self.load_config()
+        self.current_tg = 9990
+        self.current_tg_name = "Parrot Echo"
+        self.call_type = "private"
+
+        # Initialize UI widgets first before attaching logging handlers
+        self.init_ui()
+
+        # Attach Log Handler to logging after self.txt_logs widget is created
         self.log_handler = QLogHandler(self.log_signal)
         self.log_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))
         logging.getLogger().addHandler(self.log_handler)
         logging.getLogger().setLevel(logging.INFO)
-        
-        self.config = self.load_config()
+
         self.vocoder = Vocoder()
-        
+
         # Audio Engine
         self.audio = AudioEngine(
             input_device=self.config.get("input_device"),
             output_device=self.config.get("output_device")
         )
-        
+
         # DMR Homebrew Client
         self.client = DMRClient(
             callsign=self.config.get("callsign", "KE0CGB"),
@@ -70,14 +78,10 @@ class MainWindow(QMainWindow):
             on_rx_voice=self.handle_rx_voice,
             on_status_change=self.handle_status_change
         )
-        
-        self.current_tg = 9990
-        self.current_tg_name = "Parrot Echo"
-        self.call_type = "private"
-        
-        self.init_ui()
+
+        self.statusBar.showMessage("Ready. Virtual Hotspot ID: " + str(self.client.repeater_id.hex()))
         self.audio.start_playback()
-        
+
         # Auto-connect if callsign/id is configured
         QTimer.singleShot(500, self.connect_network)
 
@@ -124,19 +128,19 @@ class MainWindow(QMainWindow):
         header_box = QFrame()
         header_box.setStyleSheet("background-color: #161b22; border: 1px solid #30363d; border-radius: 8px;")
         header_layout = QHBoxLayout(header_box)
-        
+
         self.lbl_station = QLabel(f"<b>{self.config.get('callsign','KE0CGB')}</b> ({self.config.get('dmr_id',3114560)})")
         self.lbl_station.setStyleSheet("font-size: 15px; color: #58a6ff;")
-        
+
         self.lbl_status = QLabel("DISCONNECTED")
         self.lbl_status.setStyleSheet("background-color: #30363d; color: #ffffff; padding: 4px 10px; border-radius: 4px; font-weight: bold;")
-        
+
         btn_settings = QPushButton("⚙ Settings")
         btn_settings.clicked.connect(self.open_settings)
-        
+
         self.btn_connect = QPushButton("Connect")
         self.btn_connect.clicked.connect(self.toggle_connection)
-        
+
         header_layout.addWidget(self.lbl_station)
         header_layout.addStretch()
         header_layout.addWidget(self.lbl_status)
@@ -153,110 +157,110 @@ class MainWindow(QMainWindow):
         # --- Active Channel & Talkgroup Bar ---
         chan_box = QGroupBox("Active Channel & Talkgroup Tuning")
         chan_layout = QHBoxLayout(chan_box)
-        
+
         chan_layout.addWidget(QLabel("Talkgroup ID:"))
         self.txt_tg = QLineEdit(str(self.current_tg))
         self.txt_tg.setFixedWidth(90)
         chan_layout.addWidget(self.txt_tg)
-        
+
         self.chk_private = QCheckBox("Private Call")
         self.chk_private.setChecked(self.call_type == "private")
         chan_layout.addWidget(self.chk_private)
-        
+
         btn_tune = QPushButton("Tune TG")
         btn_tune.clicked.connect(self.manual_tune)
         chan_layout.addWidget(btn_tune)
-        
+
         btn_search = QPushButton("🔍 Directory Search")
         btn_search.clicked.connect(self.open_tg_search)
         chan_layout.addWidget(btn_search)
-        
+
         chan_layout.addStretch()
-        
+
         self.lbl_active_tg = QLabel(f"Active: <b>{self.current_tg_name} (TG {self.current_tg})</b>")
         self.lbl_active_tg.setStyleSheet("font-size: 14px; color: #3fb950;")
         chan_layout.addWidget(self.lbl_active_tg)
-        
+
         main_layout.addWidget(chan_box)
 
         # --- PTT & Traffic Monitor Group ---
         ptt_box = QGroupBox("Push-To-Talk Transceiver Controls")
         ptt_layout = QVBoxLayout(ptt_box)
-        
+
         self.lbl_traffic = QLabel("Idle - Listening for network traffic")
         self.lbl_traffic.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_traffic.setStyleSheet("font-size: 14px; font-weight: bold; color: #8b949e;")
         ptt_layout.addWidget(self.lbl_traffic)
-        
+
         self.btn_ptt = QPushButton("PUSH TO TALK (Spacebar)")
         self.btn_ptt.setObjectName("btnPtt")
         self.btn_ptt.setMinimumHeight(60)
         self.btn_ptt.setCursor(Qt.CursorShape.PointingHandCursor)
-        
+
         self.btn_ptt.pressed.connect(self.start_tx)
         self.btn_ptt.released.connect(self.stop_tx)
         ptt_layout.addWidget(self.btn_ptt)
-        
+
         main_layout.addWidget(ptt_box)
 
         # --- Audio Gain & Volume Sliders ---
         audio_box = QGroupBox("Audio Levels & Devices")
         audio_layout = QHBoxLayout(audio_box)
-        
+
         audio_layout.addWidget(QLabel("Speaker Volume:"))
         self.slider_vol = QSlider(Qt.Orientation.Horizontal)
         self.slider_vol.setRange(0, 200)
         self.slider_vol.setValue(100)
         self.slider_vol.valueChanged.connect(self.on_volume_changed)
         audio_layout.addWidget(self.slider_vol)
-        
+
         audio_layout.addWidget(QLabel("Mic Gain:"))
         self.slider_gain = QSlider(Qt.Orientation.Horizontal)
         self.slider_gain.setRange(0, 200)
         self.slider_gain.setValue(100)
         self.slider_gain.valueChanged.connect(self.on_gain_changed)
         audio_layout.addWidget(self.slider_gain)
-        
+
         main_layout.addWidget(audio_box)
-        
+
         self.tabs.addTab(tab_trx, "📻 Transceiver")
 
         # --- TAB 2: SYSTEM LOGS ---
         tab_logs = QWidget()
         logs_layout = QVBoxLayout(tab_logs)
-        
+
         self.txt_logs = QPlainTextEdit()
         self.txt_logs.setReadOnly(True)
         self.txt_logs.setStyleSheet("background-color: #0d1117; color: #58a6ff; font-family: Consolas, 'Courier New', monospace; font-size: 12px;")
         logs_layout.addWidget(self.txt_logs)
-        
+
         logs_btn_layout = QHBoxLayout()
         btn_clear_logs = QPushButton("Clear Logs")
         btn_clear_logs.clicked.connect(self.txt_logs.clear)
-        
+
         self.chk_autoscroll = QCheckBox("Auto-scroll logs")
         self.chk_autoscroll.setChecked(True)
-        
+
         logs_btn_layout.addWidget(self.chk_autoscroll)
         logs_btn_layout.addStretch()
         logs_btn_layout.addWidget(btn_clear_logs)
         logs_layout.addLayout(logs_btn_layout)
-        
-        self.tabs.addTab(tab_logs, "📜 System Logs")
 
-    def append_log_message(self, msg):
-        self.txt_logs.appendPlainText(msg)
-        if self.chk_autoscroll.isChecked():
-            self.txt_logs.moveCursor(QTextCursor.MoveOperation.End)
+        self.tabs.addTab(tab_logs, "📜 System Logs")
 
         # --- Status Bar ---
         self.statusBar = QStatusBar()
         self.setStatusBar(self.statusBar)
-        self.statusBar.showMessage("Ready. Virtual Hotspot ID: " + str(self.client.repeater_id.hex()))
 
         # Spacebar PTT Shortcut
         self.shortcut_space = QShortcut(QKeySequence("Space"), self)
         self.shortcut_space.activated.connect(self.toggle_space_ptt)
+
+    def append_log_message(self, msg):
+        if hasattr(self, 'txt_logs') and self.txt_logs:
+            self.txt_logs.appendPlainText(msg)
+            if hasattr(self, 'chk_autoscroll') and self.chk_autoscroll and self.chk_autoscroll.isChecked():
+                self.txt_logs.moveCursor(QTextCursor.MoveOperation.End)
 
     def connect_network(self):
         self.lbl_status.setText("CONNECTING...")
@@ -291,7 +295,7 @@ class MainWindow(QMainWindow):
         self.current_tg = int(tg_id)
         self.current_tg_name = name
         self.call_type = call_type
-        
+
         self.txt_tg.setText(str(self.current_tg))
         self.chk_private.setChecked(self.call_type == "private")
         self.lbl_active_tg.setText(f"Active: <b>{self.current_tg_name} (TG {self.current_tg})</b>")
@@ -350,7 +354,7 @@ class MainWindow(QMainWindow):
         self.btn_ptt.setStyle(self.btn_ptt.style())
         self.lbl_traffic.setText(f"🔴 TRANSMITTING TO TG {self.current_tg} ({self.current_tg_name})")
         self.lbl_traffic.setStyleSheet("font-size: 14px; font-weight: bold; color: #f85149;")
-        
+
         self.client.start_tx(self.current_tg, self.call_type)
         self.audio.start_recording(self.client.process_tx_pcm)
 
@@ -358,7 +362,7 @@ class MainWindow(QMainWindow):
         if not self.client.tx_active: return
         self.audio.stop_recording()
         self.client.stop_tx()
-        
+
         self.btn_ptt.setObjectName("btnPtt")
         self.btn_ptt.setText("PUSH TO TALK (Spacebar)")
         self.btn_ptt.setStyle(self.btn_ptt.style())
