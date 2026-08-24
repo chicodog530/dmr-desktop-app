@@ -84,33 +84,28 @@ class DMRClient:
         if self.on_status_change: self.on_status_change(False, "Disconnected")
 
     def _send_login(self):
-        """Send Homebrew RPTC Challenge / RPTL Login packet"""
+        """Send 8-byte Homebrew RPTL login request"""
         if not self.sock: return
         try:
-            # Send RPTC first (Repeater Challenge request)
-            rptc_pkt = b"RPTC" + self.repeater_id
-            self.sock.sendto(rptc_pkt, self.master_addr)
-            
-            # Also send initial RPTL if no password is set
-            if not self.password:
-                rptl_pkt = b"RPTL" + self.repeater_id + (b"\x00" * 32)
-                self.sock.sendto(rptl_pkt, self.master_addr)
-                
-            logging.info(f"Sent Homebrew Login/Challenge request to {self.master_addr}")
+            # Exact 8-byte RPTL: b"RPTL" + repeater_id (4 bytes)
+            rptl_pkt = b"RPTL" + self.repeater_id
+            self.sock.sendto(rptl_pkt, self.master_addr)
+            logging.info(f"Sent 8-byte RPTL Login to {self.master_addr} (Repeater ID: {self.repeater_id.hex()})")
         except Exception as e:
-            logging.error(f"Failed to send Homebrew login: {e}")
+            logging.error(f"Failed to send RPTL login: {e}")
 
     def _ping_loop(self):
         """Send RPTK keepalive ping every 10 seconds or retry login if disconnected"""
         while self.running:
-            time.sleep(5)
+            time.sleep(10)
             if self.sock and self.running:
                 try:
                     if self.is_connected:
+                        # 8-byte keepalive ping: b"RPTK" + repeater_id
                         ping_pkt = b"RPTK" + self.repeater_id
                         self.sock.sendto(ping_pkt, self.master_addr)
                     else:
-                        # Retry login if not connected yet
+                        # Retry login if disconnected
                         self._send_login()
                 except Exception as e:
                     logging.debug(f"Ping/Login retry error: {e}")
@@ -125,31 +120,32 @@ class DMRClient:
                 data, addr = self.sock.recvfrom(2048)
                 if not data or len(data) < 4: continue
                 
-                sig = data[0:4]
-                if sig == b"MSTC" and len(data) >= 12:
-                    # Master Challenge received: MSTC + repeater_id (4) + salt (4)
-                    salt = data[8:12]
-                    logging.info(f"Received MSTC Challenge salt from Master: {salt.hex()}")
-                    
-                    # Calculate SHA256(salt + password)
-                    pw_bytes = self.password.encode('utf-8')
-                    auth_hash = hashlib.sha256(salt + pw_bytes).digest()
-                    
-                    # Send RPTL with auth hash (b"RPTL" + repeater_id + auth_hash)
-                    rptl_pkt = b"RPTL" + self.repeater_id + auth_hash
-                    self.sock.sendto(rptl_pkt, self.master_addr)
-                    logging.info("Sent RPTL Authentication Hash to Master.")
-                    
-                elif sig == b"MSTA" or sig == b"RPTA":
-                    if not self.is_connected:
-                        self.is_connected = True
-                        logging.info("Homebrew Login Acked by Master! Connected.")
-                        if self.on_status_change: self.on_status_change(True, "Connected")
-                elif sig == b"MSTN" or sig == b"RPTN":
-                    logging.warning("Master NAK received! Incorrect Hotspot Password or DMR ID.")
+                sig = data[0:6]
+                if sig == b"RPTACK":
+                    if len(data) == 10 and not self.is_connected:
+                        # Salt challenge received from BrandMeister: b"RPTACK" (6 bytes) + salt (4 bytes)
+                        salt = data[6:10]
+                        if salt == self.repeater_id:
+                            # Final Login Ack received!
+                            self.is_connected = True
+                            logging.info("BrandMeister Login ACKED! Connected.")
+                            if self.on_status_change: self.on_status_change(True, "Connected")
+                        else:
+                            logging.info(f"Received BrandMeister Auth Salt: {salt.hex()}")
+                            # Compute SHA256(salt + password)
+                            pw_bytes = self.password.encode('utf-8')
+                            auth_hash = hashlib.sha256(salt + pw_bytes).digest()
+                            
+                            # Send 40-byte RPTK auth packet: b"RPTK" + repeater_id + auth_hash
+                            rptk_pkt = b"RPTK" + self.repeater_id + auth_hash
+                            self.sock.sendto(rptk_pkt, self.master_addr)
+                            logging.info("Sent 40-byte RPTK Authentication Hash to BrandMeister.")
+                            
+                elif sig.startswith(b"RPTNAK") or sig.startswith(b"MSTN"):
+                    logging.warning("BrandMeister NAK received! Incorrect Hotspot Password or DMR ID.")
                     self.is_connected = False
                     if self.on_status_change: self.on_status_change(False, "Auth Failed / Master NAK")
-                elif sig == b"DMRD" and len(data) >= 53:
+                elif data.startswith(b"DMRD") and len(data) >= 53:
                     # Voice Packet
                     b15 = data[15]
                     is_voice = (b15 & 0x20) == 0  # Voice burst when Data Sync (0x20) is clear
