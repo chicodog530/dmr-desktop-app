@@ -3,9 +3,10 @@ import json
 import logging
 from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                              QLabel, QPushButton, QLineEdit, QSlider, QCheckBox, 
-                             QGroupBox, QStatusBar, QMessageBox, QFrame)
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
+                             QGroupBox, QStatusBar, QMessageBox, QFrame, QTabWidget,
+                             QPlainTextEdit)
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+from PyQt6.QtGui import QIcon, QKeySequence, QShortcut, QTextCursor
 
 from ui.presets_widget import PresetsWidget
 from ui.tg_search_dialog import TGSearchDialog
@@ -16,11 +17,32 @@ from core.vocoder import Vocoder
 
 CONFIG_PATH = os.path.expanduser("~/.dmr_transceiver_config.json")
 
+class QLogSignal(QObject):
+    log_emitted = pyqtSignal(str)
+
+class QLogHandler(logging.Handler):
+    def __init__(self, signal):
+        super().__init__()
+        self.signal = signal
+
+    def emit(self, record):
+        msg = self.format(record)
+        self.signal.log_emitted.emit(msg)
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("DMR Transceiver - Desktop Terminal")
-        self.setMinimumSize(700, 520)
+        self.setMinimumSize(740, 580)
+        
+        # Logging Handler Setup
+        self.log_signal = QLogSignal()
+        self.log_signal.log_emitted.connect(self.append_log_message)
+        
+        self.log_handler = QLogHandler(self.log_signal)
+        self.log_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))
+        logging.getLogger().addHandler(self.log_handler)
+        logging.getLogger().setLevel(logging.INFO)
         
         self.config = self.load_config()
         self.vocoder = Vocoder()
@@ -80,8 +102,17 @@ class MainWindow(QMainWindow):
     def init_ui(self):
         central = QWidget(self)
         self.setCentralWidget(central)
-        main_layout = QVBoxLayout(central)
-        main_layout.setSpacing(12)
+        layout_root = QVBoxLayout(central)
+        layout_root.setSpacing(8)
+
+        # Tab Widget
+        self.tabs = QTabWidget()
+        layout_root.addWidget(self.tabs)
+
+        # --- TAB 1: TRANSCEIVER ---
+        tab_trx = QWidget()
+        main_layout = QVBoxLayout(tab_trx)
+        main_layout.setSpacing(10)
 
         # --- Top Header / Status Bar ---
         header_box = QFrame()
@@ -181,6 +212,36 @@ class MainWindow(QMainWindow):
         audio_layout.addWidget(self.slider_gain)
         
         main_layout.addWidget(audio_box)
+        
+        self.tabs.addTab(tab_trx, "📻 Transceiver")
+
+        # --- TAB 2: SYSTEM LOGS ---
+        tab_logs = QWidget()
+        logs_layout = QVBoxLayout(tab_logs)
+        
+        self.txt_logs = QPlainTextEdit()
+        self.txt_logs.setReadOnly(True)
+        self.txt_logs.setStyleSheet("background-color: #0d1117; color: #58a6ff; font-family: Consolas, 'Courier New', monospace; font-size: 12px;")
+        logs_layout.addWidget(self.txt_logs)
+        
+        logs_btn_layout = QHBoxLayout()
+        btn_clear_logs = QPushButton("Clear Logs")
+        btn_clear_logs.clicked.connect(self.txt_logs.clear)
+        
+        self.chk_autoscroll = QCheckBox("Auto-scroll logs")
+        self.chk_autoscroll.setChecked(True)
+        
+        logs_btn_layout.addWidget(self.chk_autoscroll)
+        logs_btn_layout.addStretch()
+        logs_btn_layout.addWidget(btn_clear_logs)
+        logs_layout.addLayout(logs_btn_layout)
+        
+        self.tabs.addTab(tab_logs, "📜 System Logs")
+
+    def append_log_message(self, msg):
+        self.txt_logs.appendPlainText(msg)
+        if self.chk_autoscroll.isChecked():
+            self.txt_logs.moveCursor(QTextCursor.MoveOperation.End)
 
         # --- Status Bar ---
         self.statusBar = QStatusBar()
