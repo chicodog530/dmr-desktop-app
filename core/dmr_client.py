@@ -125,28 +125,28 @@ class DMRClient:
                 data, addr = self.sock.recvfrom(2048)
                 if not data or len(data) < 4: continue
                 
-                sig = data[0:6]
-                if sig == b"RPTACK":
-                    if len(data) == 10 and not self.is_connected:
-                        # Salt challenge received from BrandMeister: b"RPTACK" (6 bytes) + salt (4 bytes)
-                        salt = data[6:10]
-                        if salt == self.repeater_id:
-                            # Final Login Ack received!
+                if data.startswith(b"RPTACK") or data.startswith(b"MSTA") or data.startswith(b"RPTA"):
+                    if self.repeater_id in data or self.is_connected:
+                        # Login confirmed!
+                        if not self.is_connected:
                             self.is_connected = True
                             logging.info("BrandMeister Login ACKED! Connected.")
                             if self.on_status_change: self.on_status_change(True, "Connected")
-                        else:
-                            logging.info(f"Received BrandMeister Auth Salt: {salt.hex()}")
-                            # Compute SHA256(salt + password)
-                            pw_bytes = self.password.encode('utf-8')
-                            auth_hash = hashlib.sha256(salt + pw_bytes).digest()
+                    elif len(data) >= 10:
+                        # Salt challenge received from BrandMeister: b"RPTACK" (6 bytes) + salt (4 bytes)
+                        salt = data[6:10]
+                        logging.info(f"Received BrandMeister Auth Salt: {salt.hex()}")
+                        
+                        # Compute SHA256(salt + password)
+                        pw_bytes = self.password.encode('utf-8')
+                        auth_hash = hashlib.sha256(salt + pw_bytes).digest()
+                        
+                        # Send 40-byte RPTK auth packet: b"RPTK" + repeater_id + auth_hash
+                        rptk_pkt = b"RPTK" + self.repeater_id + auth_hash
+                        self.sock.sendto(rptk_pkt, self.master_addr)
+                        logging.info("Sent 40-byte RPTK Authentication Hash to BrandMeister.")
                             
-                            # Send 40-byte RPTK auth packet: b"RPTK" + repeater_id + auth_hash
-                            rptk_pkt = b"RPTK" + self.repeater_id + auth_hash
-                            self.sock.sendto(rptk_pkt, self.master_addr)
-                            logging.info("Sent 40-byte RPTK Authentication Hash to BrandMeister.")
-                            
-                elif sig.startswith(b"RPTNAK") or sig.startswith(b"MSTN"):
+                elif data.startswith(b"RPTNAK") or data.startswith(b"MSTN"):
                     logging.warning("BrandMeister NAK received! Incorrect Hotspot Password or DMR ID.")
                     self.is_connected = False
                     if self.on_status_change: self.on_status_change(False, "Auth Failed / Master NAK")
